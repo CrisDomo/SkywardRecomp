@@ -1512,7 +1512,10 @@ extern "C" void visuals_draw(float scale) {
           const std::string &sec = shaders[si];
           if (!g_selected_fx.empty() && to_lower_ascii(sec) != to_lower_ascii(g_selected_fx)) continue;
 
-          const ShaderMeta &meta = get_shader_meta(root, sec);
+          // A copy: changing a parameter below saves and rescans (apply_and_save_current -> visuals_rescan(true) ->
+          // ensure_shader_index), which clears g_shader_meta_cache; a reference into it would dangle for the rest of
+          // this loop (the crash when changing any parameter but the last one).
+          const ShaderMeta meta = get_shader_meta(root, sec);
           auto sec_it = g_doc.values.find(sec);
           bool has_ini_keys = (sec_it != g_doc.values.end() && !sec_it->second.empty());
           if (!has_ini_keys && meta.params.empty()) continue;
