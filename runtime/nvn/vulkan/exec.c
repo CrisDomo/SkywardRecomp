@@ -8185,8 +8185,7 @@ static TexBackend *reshade_scratch_at(VkCommandBuffer cb, uint32_t w, uint32_t h
 // without that draw (no world post chain) is not graded at all, so a UI with nothing behind it stays clean.
 #define RESHADE_PRE_UI_FS_HASH 0x8e6c006313fee204ull  // the bloom composite's fragment shader (exec.c's fs hash)
 static int rs_preui_on = -1;
-static bool rs_preui_graded;    // this frame's game image was graded before its UI (the present grades nothing)
-static bool rs_preui_checked;   // the saved choice was restored (reshade_grade's first call): grading may start
+static uint64_t rs_preui_frame = UINT64_MAX;  // the frame (renderer_exec_frame) whose game image was graded before its UI
 static bool reshade_pre_ui(void) {
     if (rs_preui_on < 0) {
         const char *e = getenv("LARECOMP_RESHADE_PRE_UI");
@@ -8197,11 +8196,27 @@ static bool reshade_pre_ui(void) {
     return rs_preui_on;
 }
 
+// The player's saved post-processing choice (or, in a test run, LARECOMP_RESHADE=<name.ini>, which selects that preset
+// as the Visuals page would), taken once: at the first world composite or the first present, whichever comes first.
+static void reshade_restore_choice(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    const char *preset = getenv("LARECOMP_RESHADE");
+    if (preset && *preset)
+        fprintf(stderr, "[vk] ReShade: test hook selects %s -> %d\n", preset, las_reshade_select(preset));
+    else
+        fprintf(stderr, "[vk] ReShade: saved setting restored -> %d\n", las_reshade_restore());
+}
+
 // After a draw: the bloom composite into the presented image grades that image now (once per frame), before the UI.
 static void reshade_pre_ui_after_draw(VkCommandBuffer cb) {
-    if (rs_preui_graded || !rs_preui_checked || g_cur_fs_hash != RESHADE_PRE_UI_FS_HASH || !reshade_pre_ui() ||
-        !las_reshade_enabled())
-        return;
+    extern uint64_t renderer_exec_frame(void);
+    if (g_cur_fs_hash != RESHADE_PRE_UI_FS_HASH || !reshade_pre_ui()) return;
+    const uint64_t frame = renderer_exec_frame();  // (a frame boundary that holds even when its present is skipped)
+    if (rs_preui_frame == frame) return;
+    reshade_restore_choice();
+    if (!las_reshade_enabled()) return;
     if (!st.rt.ncolor || !st.rt.color[0] || !st.rt.color[0]->backend || !renderer_texture_presented(st.rt.color[0])) return;
     if (!(st.color_state[0] & 1)) return;  // (the composite blends onto the world; the blur steps into it write whole)
     NvnTexture *rt = st.rt.color[0];
@@ -8212,7 +8227,6 @@ static void reshade_pre_ui_after_draw(VkCommandBuffer cb) {
     int w = content_extent((int)img->width, img->scalable, img->sx, img->ax);
     int h = content_extent((int)img->height, img->scalable, img->sy, img->ay);
     if (w < 1 || h < 1) return;
-    rs_preui_graded = true;  // (once per frame, whatever happens below)
     vk_end_pass();           // (the composite's rendering; copies and the preset's passes record outside it)
     reshade_depth_src = reshade_main_depth((uint32_t)w, (uint32_t)h);
     TexBackend *s = reshade_scratch_at(cb, (uint32_t)w, (uint32_t)h, img->format);
@@ -8232,7 +8246,8 @@ static void reshade_pre_ui_after_draw(VkCommandBuffer cb) {
     }
     bool ok = las_reshade_record(cb, s);
     vk_full_barrier(cb);
-    if (ok) {
+    if (ok) {  // (only then: a preset still preparing, or a failed recording, may try again at a later composite)
+        rs_preui_frame = frame;
         rec_CmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
         vk_full_barrier(cb);
         static bool said;
@@ -8248,32 +8263,17 @@ static void reshade_pre_ui_after_draw(VkCommandBuffer cb) {
 static TexBackend *reshade_grade(VkCommandBuffer cb, TexBackend *pic, TexBackend *scene, const float crop[4], float fx, float fy,
                                  bool upscaled) {
     las_reshade_tick();
-    // The first presented frame takes the player's saved post-processing choice (or, in a test run,
-    // LARECOMP_RESHADE=<name.ini>, which selects that preset as the Visuals page would).
-    static bool reshade_checked;
-    if (!reshade_checked) {
-        reshade_checked = true;
-        const char *preset = getenv("LARECOMP_RESHADE");
-        if (preset && *preset)
-            fprintf(stderr, "[vk] ReShade: test hook selects %s -> %d\n", preset, las_reshade_select(preset));
-        else
-            fprintf(stderr, "[vk] ReShade: saved setting restored -> %d\n", las_reshade_restore());
-    }
-    rs_preui_checked = true;
+    reshade_restore_choice();
     TexBackend *s = &reshade_scratch;
     if (!las_reshade_enabled()) {  // (idle: give the copies back)
         reshade_free_image(s);
         reshade_free_image(&reshade_depth_img);
         reshade_depth_src = NULL;
-        rs_preui_graded = false;
         return pic;
     }
     // Before the UI: the game image was graded in place at its world's end (reshade_pre_ui_after_draw), or this frame
     // had no world post chain and stays as it is. Either way the picture is presented as it is.
-    if (reshade_pre_ui()) {
-        rs_preui_graded = false;  // (the next frame's)
-        return pic;
-    }
+    if (reshade_pre_ui()) return pic;
     uint32_t cw = (uint32_t)lroundf(scene->width * fx), ch = (uint32_t)lroundf(scene->height * fy);  // (the contents' size)
     if (cw > scene->width) cw = scene->width;
     if (ch > scene->height) ch = scene->height;
