@@ -1056,6 +1056,9 @@ void update_sources(Program& p) {
                 if (source.is_float) write(0.0f);
                 else write(static_cast<uint32_t>(0));
                 break;
+            // skyward_palette: x = softness distance, y = softness transition, z = blur distance, w = blur transition
+            // (softness first: the near zone, then the far one). skyward_palette_flags: x = valid (1 / 0), y = the
+            // palette turns the effects off (1 / 0). An integer or bool uniform gets the values rounded.
             case SourceKind::skyward_palette:
             case SourceKind::skyward_palette_flags: {
                 static uint64_t read_frame = ~0ull;
@@ -1065,8 +1068,14 @@ void update_sources(Program& p) {
                                        source.kind == SourceKind::skyward_palette ? g.soft_diff : g.off,
                                        source.kind == SourceKind::skyward_palette ? g.blur : 0.0f,
                                        source.kind == SourceKind::skyward_palette ? g.blur_diff : 0.0f};
-                for (uint32_t c = 0; c < source.count && c < 4; ++c)
-                    std::memcpy(bytes + source.offset + 4 * c, &vals[c], 4);
+                for (uint32_t c = 0; c < source.count && c < 4; ++c) {
+                    if (source.is_float) {
+                        std::memcpy(bytes + source.offset + 4 * c, &vals[c], 4);
+                    } else {
+                        const int32_t i = static_cast<int32_t>(std::lround(vals[c]));
+                        std::memcpy(bytes + source.offset + 4 * c, &i, 4);
+                    }
+                }
                 break;
             }
             case SourceKind::unsupported: break;
