@@ -26,3 +26,9 @@ GA_ADDR(SS_RAM_SKYWARD_C,                 0x700623eac6)
 // Arabic writer batch and HD button placement
 GA_ADDR(AR_QUAD_COUNT,                0x7002c8a740)
 GA_ADDR(AR_BUTTON_MANAGER,            0x700183ac48)
+
+// SS 1.0.0: dLightEnv_c::currentSpf (main bss), the stage palette the game blends by time of day and area, just before
+// the stage's 20 palettes copied from palette/palette.spf (ReShade's skyward_palette source:
+// runtime/nvn/vulkan/reshade/fx_runtime.cpp). Not mapped to 1.0.1 yet (no copy of that build to check it on): 0 there
+// turns the source off.
+GA_ADDR(SS_LIGHT_ENV_CUR_SPF,             0x70018346b8)

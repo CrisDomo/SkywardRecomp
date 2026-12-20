@@ -26,3 +26,6 @@ GA_ADDR(SS_RAM_SKYWARD_C,                 0x700623eac6)
 // Arabic writer batch and HD button placement
 GA_ADDR(AR_QUAD_COUNT,                0x7002c8a740)
 GA_ADDR(AR_BUTTON_MANAGER,            0x700183ac48)
+
+// SS_LIGHT_ENV_CUR_SPF: see runtime_v1_0_0.h; not mapped to this build yet, 0 turns ReShade's skyward_palette off.
+GA_ADDR(SS_LIGHT_ENV_CUR_SPF,             0x0)

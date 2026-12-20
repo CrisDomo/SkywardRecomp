@@ -42,12 +42,13 @@ SS_NAMES = {'FRAME_CTRL_INTERVAL_SITE', 'FRAME_TIMESTEP', 'G3D_CULL_ASPECT_SITE'
             'SS_RAM_STAMINA', 'SS_RAM_SHIELD_SLOT', 'SS_RAM_LOFTWING_A', 'SS_RAM_LOFTWING_B', 'SS_RAM_MOONJUMP_Y',
             'SS_RAM_SKYWARD_A', 'SS_RAM_SKYWARD_B', 'SS_RAM_SKYWARD_C', 'SOUND_LIST_WALK_1', 'SOUND_LIST_WALK_2',
             'SOUND_LIST_WALK_3', 'SOUND_LIST_WALK_4', 'SOUND_LIST_WALK_5', 'NPC_SOUND_INFO_APPEND_SITE', 'GAME_SCENE_PTR',
-            'MOUSELOOK_POLAR_SITE'}  # the names of the table: each has a verified SS value; a name is added with its feature
+            'MOUSELOOK_POLAR_SITE', 'SS_LIGHT_ENV_CUR_SPF'}  # the names of the table: each has a verified SS value; a name is added with its feature
 SS_NAMES.update({'AR_READER', 'AR_TAG', 'AR_GLYPH', 'AR_PRINT_IMPL', 'AR_CHAR_PRINT', 'AR_SUBMIT',
                  'AR_QUAD_COUNT', 'AR_BUTTON_MANAGER', 'AR_MODE', 'AR_SCALE', 'AR_VECTOR'})
 for group, count in [('ALIGN', 27), ('PRINT', 9), ('FLUSH', 8)]:
     SS_NAMES.update(f'AR_{group}{i}' for i in range(1, count + 1))
 LATER_ONLY = {'MOUSELOOK_POLAR_SITE'}  # found on a later build only: 0 in v1_0_0 (no site, no hook there), verified elsewhere
+FIRST_ONLY = {'SS_LIGHT_ENV_CUR_SPF'}  # verified on v1_0_0 only so far: 0 in the later builds turns their feature off
 HOOK_SITES = {'MOUSELOOK_POLAR_SITE', 'AR_READER', 'AR_TAG', 'AR_GLYPH', 'AR_MODE', 'AR_SCALE', 'AR_VECTOR'}  # the names of tools/patches.py HOOKS: a version's hooks are exactly its non-zero ones
 for group, count in [('ALIGN', 27), ('PRINT', 9), ('FLUSH', 8)]:
     HOOK_SITES.update(f'AR_{group}{i}' for i in range(1, count + 1))
@@ -58,8 +59,11 @@ for key in VERSIONS:
     assert not patch_values.keys() & runtime_values.keys(), f'{key}: define each address in one header'
     values = patch_values | runtime_values
     assert values.keys() == SS_NAMES, f'{key}: only verified SS names (extra {sorted(values.keys() - SS_NAMES)}, missing {sorted(SS_NAMES - values.keys())})'
-    assert all(v or (key == 'v1_0_0' and n in LATER_ONLY) for n, v in values.items()), \
-        f'{key}: every name needs a verified non-zero value (only {sorted(LATER_ONLY)} are 0, and only in v1_0_0)'
+    assert all(v or (key == 'v1_0_0' and n in LATER_ONLY) or (key != 'v1_0_0' and n in FIRST_ONLY)
+               for n, v in values.items()), \
+        f'{key}: every name needs a verified non-zero value (only {sorted(LATER_ONLY)} may be 0 in v1_0_0, ' \
+        f'{sorted(FIRST_ONLY)} in the later builds)'
+    assert key != 'v1_0_0' or all(values[n] for n in FIRST_ONLY), f'v1_0_0: {sorted(FIRST_ONLY)} need their address'
     assert key == 'v1_0_0' or all(values[n] for n in LATER_ONLY), f'{key}: {sorted(LATER_ONLY)} need their own address'
     nonzero = [v for v in values.values() if v]
     assert len(nonzero) == len(set(nonzero)), f'{key}: use the existing name for shared addresses'
