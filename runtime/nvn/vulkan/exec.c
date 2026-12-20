@@ -6099,6 +6099,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 
 // ================================================================== draws
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
+static void reshade_pre_ui_after_draw(VkCommandBuffer cb);  // (ReShade before the game's UI, below)
 
 // Quads / fans / polygons as a 32-bit triangle index list.
 static uint32_t *expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first, uint32_t *out_count) {
@@ -6827,6 +6828,7 @@ static void draw_(CmdRec *r, bool indexed) {
     else rec_CmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     stat_draws++;
     if (hud_census_on()) hud_census_after_draw(cb, pr);
+    reshade_pre_ui_after_draw(cb);
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
@@ -8121,6 +8123,127 @@ static VkImageView reshade_depth_view(uint32_t w, uint32_t h) {
 
 // The image to present: the post-processed picture `pic`, or a graded copy of its window crop. `scene` is the game
 // image the picture came from: the depth's region is the contents' crop (the picture's region is the window's crop).
+// The scene depth's region (dx, dy, dw, dh) blitted whole into the picture-sized copy (reshade_depth_img), when that copy
+// was just sized for `pic` by the provider. NEAREST: resampling depth values would change them.
+static void reshade_blit_depth(VkCommandBuffer cb, const TexBackend *pic, int dx, int dy, int dw, int dh) {
+    const TexBackend *src = reshade_depth_src;
+    if (!src || !(src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || src->samples != VK_SAMPLE_COUNT_1_BIT || !reshade_depth_img.image ||
+        reshade_depth_img.format != src->format || reshade_depth_img.width != pic->width ||
+        reshade_depth_img.height != pic->height)
+        return;
+    if (dx < 0) dx = 0;
+    if (dy < 0) dy = 0;
+    if (dx + dw > (int)src->width) dw = (int)src->width - dx;
+    if (dy + dh > (int)src->height) dh = (int)src->height - dy;
+    if (dw < 1 || dh < 1) return;
+    const VkImageBlit bl = {{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}},
+                            {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                            {{0, 0, 0}, {(int32_t)reshade_depth_img.width, (int32_t)reshade_depth_img.height, 1}}};
+    rec_CmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, reshade_depth_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                     VK_FILTER_NEAREST);
+    rs_dbg_blits++;
+    // Explicit depth-aspect hand-over: the blit's TRANSFER_DST writes must be visible to the preset's sampled reads
+    // (fragment and compute) before any pass samples DEPTH. GENERAL to GENERAL: no layout change.
+    const VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                      .srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                                      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                      .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                      .image = reshade_depth_img.image,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    const VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                                  .pImageMemoryBarriers = &ib};
+    rec_CmdPipelineBarrier2(cb, &dep);
+}
+
+// The scratch copy at (w, h) in `format` (reshade_scratch), reallocated when either changes.
+static TexBackend *reshade_scratch_at(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat format) {
+    TexBackend *s = &reshade_scratch;
+    if (s->image && (s->width != w || s->height != h || s->format != format)) reshade_free_image(s);
+    if (!s->image) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
+                                .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &s->image, &s->mem, NULL));
+        s->format = format; s->width = w; s->height = h; s->depth = 1; s->layers = 1; s->levels = 1;
+        s->samples = 1; s->aspect = VK_IMAGE_ASPECT_COLOR_BIT; s->base_type = VK_IMAGE_VIEW_TYPE_2D;
+        vk_image_init_layout(cb, s->image, s->aspect);
+    }
+    return s;
+}
+
+// ---- ReShade before the game's UI (LARECOMP_RESHADE_PRE_UI, on unless set to 0). Skyward Sword HD draws its HUD,
+// text and menus into the same image as the world, after the world's post-processing; grading the presented picture
+// grades them too (painted hearts, text, menus). The world's post chain ends with one full-screen additive draw of
+// the quarter-resolution bloom into the presented image (the generic copy shader below); the UI's draws all come
+// after it (F9 logs of gameplay with the HUD and of the file select). So the preset grades the game image in place
+// right after that draw, with that frame's own scene depth, and the present shows the result as it is. A frame
+// without that draw (no world post chain) is not graded at all, so a UI with nothing behind it stays clean.
+#define RESHADE_PRE_UI_FS_HASH 0x8e6c006313fee204ull  // the bloom composite's fragment shader (exec.c's fs hash)
+static int rs_preui_on = -1;
+static bool rs_preui_graded;    // this frame's game image was graded before its UI (the present grades nothing)
+static bool rs_preui_checked;   // the saved choice was restored (reshade_grade's first call): grading may start
+static bool reshade_pre_ui(void) {
+    if (rs_preui_on < 0) {
+        const char *e = getenv("LARECOMP_RESHADE_PRE_UI");
+        rs_preui_on = !e || atoi(e) != 0;
+        LOG("[vk] ReShade: %s\n", rs_preui_on ? "grades before the game's UI (LARECOMP_RESHADE_PRE_UI=0: the presented picture)"
+                                              : "grades the presented picture");
+    }
+    return rs_preui_on;
+}
+
+// After a draw: the bloom composite into the presented image grades that image now (once per frame), before the UI.
+static void reshade_pre_ui_after_draw(VkCommandBuffer cb) {
+    if (rs_preui_graded || !rs_preui_checked || g_cur_fs_hash != RESHADE_PRE_UI_FS_HASH || !reshade_pre_ui() ||
+        !las_reshade_enabled())
+        return;
+    if (!st.rt.ncolor || !st.rt.color[0] || !st.rt.color[0]->backend || !renderer_texture_presented(st.rt.color[0])) return;
+    if (!(st.color_state[0] & 1)) return;  // (the composite blends onto the world; the blur steps into it write whole)
+    NvnTexture *rt = st.rt.color[0];
+    if (st.viewport[0][2] < 0.9f * (float)rt->width || st.viewport[0][3] < 0.9f * (float)rt->height) return;  // (full screen)
+    TexBackend *img = rt->backend;
+    if (!img->image || (img->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || img->samples != VK_SAMPLE_COUNT_1_BIT) return;
+    // Dynamic resolution: the contents are the top-left part.
+    int w = content_extent((int)img->width, img->scalable, img->sx, img->ax);
+    int h = content_extent((int)img->height, img->scalable, img->sy, img->ay);
+    if (w < 1 || h < 1) return;
+    rs_preui_graded = true;  // (once per frame, whatever happens below)
+    vk_end_pass();           // (the composite's rendering; copies and the preset's passes record outside it)
+    reshade_depth_src = reshade_main_depth((uint32_t)w, (uint32_t)h);
+    TexBackend *s = reshade_scratch_at(cb, (uint32_t)w, (uint32_t)h, img->format);
+    static bool provider_set;
+    if (!provider_set) { las_reshade_set_depth_provider(reshade_depth_view); provider_set = true; }
+    if (!las_reshade_ready(s)) { ss_forget(); return; }
+    vk_full_barrier(cb);
+    const VkImageSubresourceLayers l = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkImageCopy in = {l, {0, 0, 0}, l, {0, 0, 0}, {(uint32_t)w, (uint32_t)h, 1}};
+    rec_CmdCopyImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, s->image, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
+    vk_full_barrier(cb);
+    const TexBackend *d = reshade_depth_src;
+    if (d) {
+        int dw = content_extent((int)d->width, d->scalable, d->sx, d->ax);
+        int dh = content_extent((int)d->height, d->scalable, d->sy, d->ay);
+        reshade_blit_depth(cb, s, 0, 0, dw, dh);
+    }
+    bool ok = las_reshade_record(cb, s);
+    vk_full_barrier(cb);
+    if (ok) {
+        rec_CmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
+        vk_full_barrier(cb);
+        static bool said;
+        if (!said) {
+            said = true;
+            LOG("[vk] ReShade: graded %dx%d before the UI (depth %s)\n", w, h, d ? "yes" : "none");
+        }
+    }
+    ss_forget();  // (the preset bound its own pipelines and state: the next draw sets everything again)
+}
+
 // Inside the window image's rendering (suspended around the copy and the preset's passes). Never touches `pic`.
 static TexBackend *reshade_grade(VkCommandBuffer cb, TexBackend *pic, TexBackend *scene, const float crop[4], float fx, float fy,
                                  bool upscaled) {
@@ -8136,11 +8259,19 @@ static TexBackend *reshade_grade(VkCommandBuffer cb, TexBackend *pic, TexBackend
         else
             fprintf(stderr, "[vk] ReShade: saved setting restored -> %d\n", las_reshade_restore());
     }
+    rs_preui_checked = true;
     TexBackend *s = &reshade_scratch;
     if (!las_reshade_enabled()) {  // (idle: give the copies back)
         reshade_free_image(s);
         reshade_free_image(&reshade_depth_img);
         reshade_depth_src = NULL;
+        rs_preui_graded = false;
+        return pic;
+    }
+    // Before the UI: the game image was graded in place at its world's end (reshade_pre_ui_after_draw), or this frame
+    // had no world post chain and stays as it is. Either way the picture is presented as it is.
+    if (reshade_pre_ui()) {
+        rs_preui_graded = false;  // (the next frame's)
         return pic;
     }
     uint32_t cw = (uint32_t)lroundf(scene->width * fx), ch = (uint32_t)lroundf(scene->height * fy);  // (the contents' size)
@@ -8178,19 +8309,7 @@ static TexBackend *reshade_grade(VkCommandBuffer cb, TexBackend *pic, TexBackend
     extern void vk_frame_resume(void);
     // The layout inits below (this copy's image and the provider's depth image) record outside the window image's rendering.
     vk_frame_suspend();
-    if (s->image && (s->width != (uint32_t)w || s->height != (uint32_t)h || s->format != pic->format)) reshade_free_image(s);
-    if (!s->image) {
-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = pic->format,
-                                .extent = {(uint32_t)w, (uint32_t)h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-                                .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &s->image, &s->mem, NULL));
-        s->format = pic->format; s->width = (uint32_t)w; s->height = (uint32_t)h; s->depth = 1; s->layers = 1; s->levels = 1;
-        s->samples = 1; s->aspect = VK_IMAGE_ASPECT_COLOR_BIT; s->base_type = VK_IMAGE_VIEW_TYPE_2D;
-        vk_image_init_layout(cb, s->image, s->aspect);
-    }
+    s = reshade_scratch_at(cb, (uint32_t)w, (uint32_t)h, pic->format);
     // Before ready(): a preset sampling DEPTH makes ready() ask the provider whether this frame has the depth (that
     // call also allocates the picture-sized depth image, so the blit below always has its destination).
     static bool provider_set;
@@ -8212,40 +8331,8 @@ static TexBackend *reshade_grade(VkCommandBuffer cb, TexBackend *pic, TexBackend
     rec_CmdCopyImage(cb, pic->image, VK_IMAGE_LAYOUT_GENERAL, s->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     vk_full_barrier(cb);
     // The copy is refreshed only when this present has a scene depth; otherwise the preset gets the last copy (reshade_depth_view).
-    const TexBackend *src = reshade_depth_src;
-    if (src && (src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && src->samples == VK_SAMPLE_COUNT_1_BIT && reshade_depth_img.image &&
-        reshade_depth_img.format == src->format && reshade_depth_img.width == s->width &&
-        reshade_depth_img.height == s->height) {  // (only the image the provider just sized for this picture)
-        // The scene depth's crop (the contents' region the window shows) blitted whole into the picture-sized copy, so
-        // the preset addresses both with the same uv. NEAREST: resampling depth values would change them.
-        int dx = (int)lroundf(depth[0]), dy = (int)lroundf(depth[1]);
-        int dw = (int)lroundf(depth[2]), dh = (int)lroundf(depth[3]);
-        if (dx < 0) dx = 0;
-        if (dy < 0) dy = 0;
-        if (dx + dw > (int)src->width) dw = (int)src->width - dx;
-        if (dy + dh > (int)src->height) dh = (int)src->height - dy;
-        if (dw >= 1 && dh >= 1) {
-            const VkImageBlit bl = {{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}},
-                                    {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
-                                    {{0, 0, 0}, {(int32_t)reshade_depth_img.width, (int32_t)reshade_depth_img.height, 1}}};
-            rec_CmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, reshade_depth_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
-                             VK_FILTER_NEAREST);
-            rs_dbg_blits++;
-            // Explicit depth-aspect hand-over: the blit's TRANSFER_DST writes must be visible to the preset's sampled reads
-            // (fragment and compute) before any pass samples DEPTH. GENERAL to GENERAL: no layout change.
-            const VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                                              .srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
-                                              .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                              .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                              .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                              .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                              .image = reshade_depth_img.image,
-                                              .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
-            const VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
-                                          .pImageMemoryBarriers = &ib};
-            rec_CmdPipelineBarrier2(cb, &dep);
-        }
-    }
+    // (the scene depth's crop, the contents' region the window shows, so the preset addresses both with the same uv)
+    reshade_blit_depth(cb, s, (int)lroundf(depth[0]), (int)lroundf(depth[1]), (int)lroundf(depth[2]), (int)lroundf(depth[3]));
     bool ok = las_reshade_record(cb, s);
     static bool graded_once;
     if (ok && !graded_once) {
