@@ -101,6 +101,7 @@ Comma-separated entries, each starting with a frame:
 | `LARECOMP_MENU_AT` | frame | Open the overlay menu at that frame. |
 | `LARECOMP_MENU_TAB` | tab number | The tab the overlay menu opens on (0 Video, 1 Audio, 2 Cheats, 6 General, 8 Controls, 9 Quit, 10 Saves, 11 Mods). |
 | `LARECOMP_RESHADE` | preset file | Select that ReShade preset (a `.ini` name in `reshade/presets/`) at the first presented frame, as the Visuals page would, so scripted runs can test post-processing. It also becomes the saved choice, overriding whatever the player had. Ray-traced presets and the depth they need: [reshade-raytracing.md](reshade-raytracing.md). |
+| `LARECOMP_RESHADE_PRE_UI` | `0` | Grade the presented picture (the game image with its HUD and menus) instead of grading the game image before its UI. |
 | `LARECOMP_FONT` | font file | Use this file for the system fonts the game asks for (.ttf, .otf, .ttc, .bfttf). |
 
 ## Logging and diagnostics

@@ -75,7 +75,12 @@ MIT-licensed starter set, `third_party/reshade_defaults/` (packaged as `reshade-
 until the version is bumped. `tools/test_reshade_fx.py` checks that each shipped shader has its MIT text, is listed in
 `NOTICES.md` and compiles. Henriko's presets and shaders are never bundled. In
 `backend_present_now`, before `vk_present_draw`, the pass grades a copy of the game picture, so the menu and OSD are
-never graded and the temporal upscalers (FSR, DLSS) still take their colour from the graded image. Disabled, the hook
+never graded and the temporal upscalers (FSR, DLSS) still take their colour from the graded image. SS draws its own
+HUD, text and menus into that same picture after the world's post-processing, so by default (`exec.c`
+`reshade_pre_ui_after_draw`) the preset grades the game image in place right after the world's last post-processing
+draw, the full-screen bloom composite, with that frame's scene depth, and the present then shows it as it is: the
+game's UI, drawn later, stays ungraded too. A frame without that draw (menus with nothing behind them) is not graded.
+`LARECOMP_RESHADE_PRE_UI=0` grades the copy at the present instead. Disabled, the hook
 costs two atomic loads. Ported from Longshot's native ReShade runtime; added for SS's presets: R8G8B8A8 and
 RG16F/R16F render targets, up to four render targets per pass, mip chains for textures that declare `MipLevels`, and
 the `source = "frametime" / "framecount" / "random"` uniforms rewritten every frame. A preset that samples DEPTH
