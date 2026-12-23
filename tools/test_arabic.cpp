@@ -5,8 +5,12 @@
 
 extern "C" {
 #include "../runtime/hle/hooks.c"
+#include "../runtime/hle/game_guards.c"
 Settings g_settings;
 bool g_arabic_active;
+void mouse_look_take(float *dyaw, float *dpitch) { (void)dyaw, (void)dpitch; }
+void mouse_look_hook_ran(void) {}
+int game_in_play(void) { return 0; }
 }
 
 static GameAddrs addresses;
@@ -71,7 +75,7 @@ extern "C" void guest_call(Cpu* c, uint64_t pc) {
     } else assert(pc == GA(AR_SUBMIT));
 }
 
-// A zero result executes the original instruction in gen.py. Check the inputs to
+// A zero result executes the original instruction in the lifted code. Check the inputs to
 // that instruction too, including reader position, alignment and cursor metrics.
 static void test_passthrough() {
     const u16 sample[] = {'H', 'i', ' ', 14, 0, 3, 2, 0x628, 0xe9, 0x65e5, 15, 0, 3,

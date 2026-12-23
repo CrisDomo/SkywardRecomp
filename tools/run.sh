@@ -19,4 +19,6 @@ kill -9 $PID 2>/dev/null && echo "(still running after ${SECS}s, killed)"
 wait $PID 2>/dev/null
 grep -v "^\[svc\]" build/run.log | grep -v "host backtrace" | grep -vE "^\s+[0-9]+ +(skywardrecomp|libsystem)" | tail -${TAIL:-40}
 ADDRS=$(grep -oE "f_[0-9a-f]{10}" build/run.log | head -${DEPTH:-14} | sed 's/f_//' | tr '\n' ' ')
-[ -n "$ADDRS" ] && (cd tools && ./venv/bin/python sym.py $ADDRS)
+[ -n "$ADDRS" ] && for map in generated*/*/addr-map.tsv; do  # (one map per module: an address shows under its own)
+    [ -f "$map" ] && cargo run -q --manifest-path builder/Cargo.toml -p skywardgen -- sym --map "$map" $ADDRS | grep -v ": ?$"
+done

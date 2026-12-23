@@ -3,3 +3,30 @@
 // The application manifest (RT_MANIFEST 24, ID 1): UTF-8 as the process code page - a game files folder, or SkywardRecomp's
 // own folder, named with non-ASCII characters wasn't found (fopen and friends read paths in the system code page)
 1 24 "windows.manifest"
+// Explorer's Properties > Details (Makefile: from LARECOMP_VERSION)
+#ifndef APP_VERSION_NUM
+#define APP_VERSION_NUM 0,0,0,0
+#define APP_VERSION_STR "dev"
+#endif
+1 VERSIONINFO
+FILEVERSION APP_VERSION_NUM
+PRODUCTVERSION APP_VERSION_NUM
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "SkywardRecomp"
+            VALUE "ProductName", "SkywardRecomp"
+            VALUE "OriginalFilename", "skywardrecomp.exe"
+            VALUE "FileVersion", APP_VERSION_STR
+            VALUE "ProductVersion", APP_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

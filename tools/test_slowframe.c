@@ -1,5 +1,5 @@
 // Slow-frame log (runtime/nvn/slowframe.c): a slow frame within 2 s of a level change is counted only, unless
-// LARECOMP_SLOW_FRAME_LOADS=1 asks for its detail too. tools/test_slowframe.py.
+// LARECOMP_SLOW_FRAME_LOADS=1 asks for its detail too. builder/crates/repotests/tests/native_tests.rs.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

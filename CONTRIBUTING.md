@@ -53,15 +53,15 @@ them, then `make -j10`.
 
 ## Project layout
 
-- `tools/gen.py` - the recompiler: translates the game's executables into C (`generated/`, never committed).
-  `tools/patches.py` holds code patches applied during generation; every patch site checks the original instruction
-  word, so a wrong address fails loudly instead of silently.
+- `builder/` - the recompiler and the repo's tools, in Rust. `crates/skywardgen` translates the game's executables
+  (generated code is never committed); code patches applied while generating are in `crates/sem/src/patches.rs`, and
+  every patch site checks the original instruction word, so a wrong address fails loudly instead of silently.
 - `runtime/game_addresses/` - the game's addresses, one table per game version: `versions.h` lists the versions
   by the main program's build ID (1.0.1 and 1.1.0 share one), `patches_<version>.h` holds the addresses used by the
-  patch generator (read by `tools/game_addresses.py`, part of the game-library identity) and `runtime_<version>.h`
+  patch generator (part of the game-library identity) and `runtime_<version>.h`
   the runtime-only ones (adding one does not invalidate generated code). Every version has the same names. The
   generator and the runtime pick the table by build ID (unknown IDs are refused); runtime code reads an address as
-  `GA(NAME)`. Add a name to `*_v1_0_0.h`, then regenerate the others with `tools/version_map.py` (it maps code
+  `GA(NAME)`. Add a name to `*_v1_0_0.h`, then regenerate the others with ``skytools version-map`` (it maps code
   addresses through identical functions and refuses anything it can't map). Guest memory layout constants and
   object field offsets are separate. Instruction checks still guard patch sites.
 - `runtime/` - the host side:
@@ -86,34 +86,34 @@ them, then `make -j10`.
   layer and its debug callback, and exits with a failure status on the first validation error. Warnings continue.
   `LARECOMP_VK_VALIDATION=1` keeps the existing best-effort, log-only behavior.
 
-For address-table changes, run `python tools/test_game_addresses.py`. It checks native/Python agreement,
-patch-output fingerprints from the pre-refactor `beta_5` build, hook records, that every version has the same names
-and uncentralized addresses without game files. With `--game v1_0_0=<folder> --game v1_0_1=<folder>` (your extracted
-game files) it also checks every patch and hook instruction and the randomizer's patch sites on each version, and
-that the committed tables match `tools/version_map.py`'s output. For full generation equivalence, generate from the same player-provided `exefs/main` and `exefs/sdk`
-with both revisions, then run `python tools/test_game_addresses.py --compare-generated /path/to/before /path/to/after`.
-The comparison checks every generated C file byte-for-byte.
+Run the Rust tests from the repository root:
 
-## Tests
+```
+cargo test --release --manifest-path builder/Cargo.toml --workspace
+```
 
-`python tools/test_save.py` exercises the production save handlers against temporary files, without game data.
+For address-table changes, `-p skyward-repotests --test game_addresses` checks that every version has the same names
+and that no address is left outside the tables, without game files. With `SKYWARD_GAME_V1_0_0=<folder>` and
+`SKYWARD_GAME_V1_0_1=<folder>` (your extracted game files) it also checks every RomFS file against the version's list.
 
 Build-cache regression tests use synthetic inputs and the production scheduler:
-`python tools/test_build_cache.py` and `python tools/test_gamebuild_resume.py`.
-On Windows, also run `python tools/test_windows_processes.py` to check independent
-helper process trees, descendant cleanup and crash exit codes. `CC` / `CXX` select
+`-p skyward-repotests --test native_tests` and `--test gamebuild_resume`. On Windows, also run `--test windows_only`
+to check independent helper process trees, descendant cleanup and crash exit codes. `CC` / `CXX` select
 the native compiler (defaults: `clang` / `clang++`). For a release smoke test,
 cancel a real game-code build after some objects finish, resume it, inspect the
 reused/compiled counts in the log, and launch the resulting game library.
 
 ## Code style
 
+- No new Python: tools, tests and build glue are Rust (or bash for short glue). The repo is moving off Python
+  (`docs/python-audit.md`); `tools/pyfree.sh` (CI job `pyfree`) fails on a new `.py` file or Python call. When you
+  remove Python, run `tools/pyfree.sh --shrink` in the same commit.
 - Match the surrounding code: its naming, structure and comment density. Comments explain *why* (what the game does,
   what an address is, which seed or bug showed the problem), not what the next line does.
 - Keep randomizer and game-facing text in the game's own style: pickup messages go through the game's message box,
   not custom pop-ups; settings get short labels, not paragraphs.
 - New randomizer options must keep older seed IDs loading (see the seed ID notes in `runtime/ui/rando_tab.mm`).
-- A new UI colour goes into `runtime/ui/palette.h`, never a literal in a `.mm`; `tools/test_ui_palette.py` checks the
+- A new UI colour goes into `runtime/ui/palette.h`, never a literal in a `.mm`; `builder/crates/repotests/tests/text_checks2.rs` checks the
 tokens, the contrast and the type scale.
 
 ## Pull requests

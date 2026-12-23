@@ -1,6 +1,6 @@
 // Is the extraction already in extracted/ the one this .nsp (and update) would make? Then the launcher keeps it: the
-// extraction rewrites 7+ GB, so it must not run again for the same package. Pure text checks on tools/extract.py's
-// extraction-manifest.json and index.json; runtime/ui/launcher.mm reads the files. tools/test_extract_current.py.
+// extraction rewrites 7+ GB, so it must not run again for the same package. Pure text checks on the extractor's
+// extraction-manifest.json and index.json; runtime/ui/launcher.mm reads the files. builder/crates/extractor/tests/extract_current.rs.
 #pragma once
 #include <stddef.h>
 #include <string.h>

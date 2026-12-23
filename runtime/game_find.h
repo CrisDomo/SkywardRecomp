@@ -49,3 +49,7 @@ void game_find_describe(const GameFind *g, char *out, size_t out_size);
 
 // Does this package need the console's prod.keys? 0: a decrypted dump (.dnsp / .dxci), whose NCAs are in the clear, or a .nup (never encrypted); 1: anything else.
 int game_package_needs_keys(const char *path);
+
+// Is this folder the game's unpacked romfs? region_common in it, or — extracted without that folder (issues #94, #73) —
+// the sound bank Sound/WZSound.brsar. The runtime's fs.c gates on the same answer.
+int game_is_romfs_dir(const char *dir);

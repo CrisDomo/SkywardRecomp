@@ -1,0 +1,12 @@
+[package]
+name = "skyward-llvm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+skyward-mir = { path = "../mir" }
+skyward-passes = { path = "../passes" }
+
+[dev-dependencies]
+skyward-cfg = { path = "../cfg" }
+skyward-sem = { path = "../sem" }

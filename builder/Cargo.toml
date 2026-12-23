@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/image", "crates/runtime", "crates/a64", "crates/cfg", "crates/mir", "crates/sem", "crates/passes", "crates/llvm", "crates/lift", "crates/skywardgen", "crates/build-tools", "crates/build-compile", "crates/extractor", "crates/tools", "crates/repotests", "crates/liftdiff"]
+resolver = "2"
+
+# The helpers as they are shipped (make gen-helper, extract-helper): small. Everything else builds with plain release.
+[profile.dist]
+inherits = "release"
+lto = true
+codegen-units = 1
+strip = true

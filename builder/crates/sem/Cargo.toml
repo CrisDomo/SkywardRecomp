@@ -1,0 +1,9 @@
+[package]
+name = "skyward-sem"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+skyward-a64 = { path = "../a64" }
+skyward-cfg = { path = "../cfg" }
+skyward-mir = { path = "../mir" }

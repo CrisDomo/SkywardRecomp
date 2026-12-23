@@ -1,11 +1,11 @@
 # Log triage: when an issue or a comment has an attached skywardrecomp.log (a github.com/user-attachments/files/... link),
-# tools/log_triage.py keeps one bot comment on the issue with a short summary of the newest logs (build, system, GPU,
+# `skytools log-triage` (builder/crates/tools) keeps one bot comment on the issue with a short summary of the newest logs (build, system, GPU,
 # settings, how the run ended, frame rate, notable lines) and a "log: crash" / "log: device-lost" / "log: ok" label.
 #
 # Security: no issue or comment text is ever put into this file's expressions or a shell. The script gets only the
 # issue number (from the event, or the dispatch input, checked to be digits) and reads the issue itself through the
 # API; logs are downloaded with a size cap from GitHub's attachment host only and only parsed. The default branch's
-# script runs (a dispatch runs the dispatched branch's, for testing); no pull request code is ever checked out.
+# tool is built and runs (a dispatch runs the dispatched branch's, for testing); no pull request code is ever checked out.
 #
 # Issue events only run this file from the default branch. workflow_dispatch (Actions tab or `gh workflow run`)
 # tests it on any branch once the file is on the default branch: dry run (the default) prints the comment in the job
@@ -45,12 +45,17 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.repository.default_branch }}
           persist-credentials: false
-          sparse-checkout: tools/log_triage.py
-          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            builder
+            tools/data
+          sparse-checkout-cone-mode: true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build the triage tool
+        run: cargo build --release --locked --manifest-path builder/Cargo.toml -p skyward-tools
       - name: Summarise the attached logs
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: python3 -I tools/log_triage.py issue
+        run: builder/target/release/skytools log-triage issue
 

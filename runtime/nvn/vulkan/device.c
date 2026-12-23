@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../crash_detect.h"
 #include "../../paths.h"
 #include "../../rt.h"  // (HEAP_MAX: lazy_heap_predicted)
 #include "../../settings.h"
@@ -35,7 +36,7 @@ static SDL_Window *window;
 // The system memory heap a whole-heap import (exec.c host_import) lands in and what it can hold: the largest heap with
 // a host-visible memory type that isn't device-local (all of them device-local: the largest host-visible one), the
 // smaller of its size and its budget (budget 0: unknown). -1: no host-visible heap. Plain types, so
-// tools/test_gmem_lowmem.py builds it without Vulkan headers.
+// builder/crates/repotests/tests/harness_src.rs builds it without Vulkan headers.
 typedef struct { uint64_t size, budget; bool device_local, host_visible; } ImportHeap;
 static int import_heap_room(const ImportHeap *h, uint32_t n, uint64_t *room) {
     int best = -1;
@@ -333,6 +334,21 @@ void vk_log_memory(const char *why) {
             (unsigned long long)(mp->memoryHeaps[i].size >> 20), (unsigned long long)(b[i].budget >> 20),
             (unsigned long long)(b[i].usage >> 20), (unsigned long long)(b[i].statistics.allocationBytes >> 20),
             b[i].statistics.allocationCount);
+}
+
+// This app's own VRAM: the device-local heaps' VMA allocations (textures, buffers, render targets this runtime created),
+// not the card's whole use - other programs share the GPU. The benchmark overlay prints this (runtime/bench_hud.c), so a
+// reading is about this app; mem_info_vram_used from sysfs counts every process on the card.
+uint64_t renderer_vram_own(void) {
+    if (!g_vk.vma) return 0;
+    const VkPhysicalDeviceMemoryProperties *mp;
+    vmaGetMemoryProperties(g_vk.vma, &mp);
+    VmaBudget b[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(g_vk.vma, b);
+    uint64_t own = 0;
+    for (uint32_t i = 0; i < mp->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++)
+        if (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) own += b[i].statistics.allocationBytes;
+    return own;
 }
 
 // ---- pipeline cache file
@@ -655,7 +671,7 @@ static void create_device(void) {
     b->shaderStorageImageReadWithoutFormat = h->shaderStorageImageReadWithoutFormat;
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     b->depthBiasClamp = h->depthBiasClamp;
-    b->depthClamp = h->depthClamp;
+    g_vk.depth_clamp = b->depthClamp = h->depthClamp;
     b->largePoints = h->largePoints;
     b->wideLines = h->wideLines;
     b->imageCubeArray = h->imageCubeArray;
@@ -773,11 +789,15 @@ static int interp_display_hz(void) {
     return dm ? (int)(dm->refresh_rate + 0.5f) : 0;
 }
 
+// runtime/autocal.c: the display's refresh (the same number the frame pacing uses).
+int renderer_display_hz(void) { return interp_display_hz(); }
+
 // the frame rate setting runs faster than the display (pace_fast): no FIFO, whose vsync wait would hold the frames at
 // the refresh rate and slow the game (its timestep is the target's); the swapchain's choice, to recreate on a change
 static bool sc_fast;
 // the frame-generation state the swapchain was made with: a maker runs (FIFO) or not; a change recreates it
 static bool sc_wait;
+static bool sc_vsync;  // the V-Sync setting the swapchain was made with: a change makes a new one (it applies at once)
 static bool frames_fast(void) {
     const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
     return pace_fast(dm ? (int)(dm->refresh_rate + 0.5f) : 0);
@@ -785,9 +805,22 @@ static bool frames_fast(void) {
 
 // the frame-generation state the swapchain was made with: a maker runs (FIFO) or not; a change recreates it.
 // LARECOMP_VK_PRESENT wins (a diagnostic run presents as asked), and then no swapchain is recreated for the maker.
+// The game's cadence for the frame generation plan (backend_present_now, fg_wait_present_now): the fps setting's
+// target, 60 with Auto (the game's own 60 Hz cadence); Unlocked: the display's own rate, so the plan makes no frames
+// (the game already runs as fast as the PC allows, up to 240: with 60 the plan made 2-4 window images a game frame
+// for 200 fps of real frames).
+static int fg_game_hz(void) {
+    int t = rt_fps_target();
+    if (t == FPS_UNLOCKED) {
+        int d = interp_display_hz();
+        return d > 0 ? d : 60;
+    }
+    return t >= 24 ? t : 60;
+}
+
 static bool fg_wait_present_now(void) {
     if (getenv("LARECOMP_VK_PRESENT")) return false;
-    return framegen_sched_wants_wait_present(interp_display_hz());
+    return framegen_sched_wants_wait_present(fg_game_hz(), interp_display_hz());
 }
 
 static VkPresentModeKHR present_mode(void) {
@@ -819,6 +852,7 @@ static VkPresentModeKHR present_mode(void) {
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
     sc_fast = frames_fast();
     sc_wait = fg_wait_present_now();
+    sc_vsync = g_settings.vsync;
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
 #ifdef VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
     // No MAILBOX and frames above the refresh (Unlocked at 3x/4x): FIFO_LATEST_READY keeps the picture whole, and its
@@ -992,7 +1026,7 @@ bool vk_frame_begin(const float clear[4]) {
     if (!owned) WAITING(rec_wait_presents(rec_presents_queued()));
     bool recreated = false;
     if (im_recreate || rec_present_recreate() || (g_vk.swapchain && frames_fast() != sc_fast) ||
-        (g_vk.swapchain && sc_wait != fg_wait_present_now())) {
+        (g_vk.swapchain && sc_wait != fg_wait_present_now()) || (g_vk.swapchain && sc_vsync != g_settings.vsync)) {
         im_recreate = false;
         recreate_swapchain();
         recreated = true;
@@ -1450,8 +1484,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     if (menu) framegen_sched_reset("the menu is open");
     if (fg_last_dyn >= 0 && dyn != fg_last_dyn) framegen_sched_reset("the dynamic resolution stepped");
     fg_last_tex = t, fg_last_frame = frame, fg_last_dyn = dyn;
-    int game_hz = rt_fps_target();
-    if (game_hz < 24) game_hz = 60;  // (FPS_AUTO / Unlocked: the game's own 60 Hz cadence)
+    int game_hz = fg_game_hz();
     FrameGenFrameIn fgi = {.setting = g_settings.framegen, .display_hz = interp_display_hz(), .game_hz = game_hz,
                            .blocked = represent || menu, .scene_reset = false};
     fg_frame = framegen_sched_begin_frame(&fgi);
@@ -1535,11 +1568,20 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         if (menu_at && (long)frame + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
         // (ImGui records through vk_overlay_begin / vk_overlay_end, when it draws anything)
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+        {   // first-run calibration / "Recalibrate": measures on the frames it gets (runtime/autocal.c)
+            extern void autocal_frame(uint64_t now_ns);
+            autocal_frame(SDL_GetTicksNS());
+        }
         pp_mark(PP_OVERLAY);
-        static long win_shot = -1;
+        static long win_shot = -1, ws_from = -1, ws_n;
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
+        // LARECOMP_WINDOW_SHOTS=<from>,<count>: the window image of that many frames in a row -> build/window_<frame>.png
+        if (ws_from < 0 && (ws_from = 0, getenv("LARECOMP_WINDOW_SHOTS"))) sscanf(getenv("LARECOMP_WINDOW_SHOTS"), "%ld,%ld", &ws_from, &ws_n);
         bool shot = win_shot && (long)frame + 1 == win_shot;
-        vk_frame_end(shot ? "build/window.png" : NULL);
+        char ws_path[64];
+        bool series = ws_from && (long)frame + 1 >= ws_from && (long)frame + 1 < ws_from + ws_n;
+        if (series) snprintf(ws_path, sizeof ws_path, "build/window_%05ld.png", (long)frame + 1);
+        vk_frame_end(shot ? "build/window.png" : series ? ws_path : NULL);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) exit_after_shot();
     } else {
         renderer_submit();
@@ -1551,10 +1593,36 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     frames++;
     static long shot_every = -1;
     if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
-    {   // LARECOMP_GPUPROF_AT=<frame>[,<frame>...]: GPU time per pass of those frames ("[gpuprof]" in the log)
+    {   // LARECOMP_GPUPROF_AT=<frame>[,<frame>...]: GPU time per pass of those frames ("[gpuprof]" in the log).
+        // LARECOMP_GPUPROF_RANGE=<first>,<count>: the same marks on count consecutive frames, pooled into one p50/p95
+        // table per pass. One frame's numbers move several-fold between runs, so only the pooled table can carry a claim.
         extern bool g_gpuprof_frame;
         extern void vk_gpuprof_report(void);
+        extern void vk_gpuprof_accumulate(bool on);
+        extern void vk_gpuprof_summary(void);
         if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(); }
+        static long r_first = -1, r_count, r_left;
+        static int r_init, r_pending_summary;
+        if (!r_init) {
+            r_init = 1;
+            const char *r = getenv("LARECOMP_GPUPROF_RANGE");
+            if (r && *r) {
+                r_first = strtol(r, NULL, 10);
+                const char *c = strchr(r, ',');
+                r_count = c && c[1] ? strtol(c + 1, NULL, 10) : 60;
+                if (r_count < 1) r_count = 1;
+                r_left = r_count;
+                LOG("[gpuprof] range: frames %ld..%ld pooled\n", r_first, r_first + r_count - 1);
+            }
+        }
+        if (r_pending_summary) {  // (the last frame's rows are in: print the table once)
+            vk_gpuprof_summary();
+            r_pending_summary = 0, r_first = -1;
+        } else if (r_first >= 0 && r_left > 0 && (long)frame + 1 >= r_first) {
+            if (r_left == r_count) vk_gpuprof_accumulate(true);
+            g_gpuprof_frame = true;
+            if (--r_left == 0) r_pending_summary = 1;
+        }
         const char *e = getenv("LARECOMP_GPUPROF_AT");
         for (const char *p = e; p && *p;) {
             long at = strtol(p, (char **)&p, 10);
@@ -1640,6 +1708,22 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
 // The game thread's side of a present: the frame counters and the per-frame hooks (input, pacing, test hooks).
 static void present_hooks(void) {
     total_frames++;
+    {   // LARECOMP_FPS_AT=<frame>:<auto|30|60|90|120|unlocked>: change the frame rate setting at that presented frame
+        static long at = -1;
+        static int val;
+        if (at < 0) {
+            const char *e = getenv("LARECOMP_FPS_AT");
+            at = 0;
+            char v[32];
+            if (e && sscanf(e, "%ld:%31s", &at, v) == 2)
+                val = !strcmp(v, "unlocked") ? FPS_UNLOCKED : !strcmp(v, "auto") ? FPS_AUTO : atoi(v);
+            else at = 0;
+        }
+        if (at && (long)total_frames == at) {
+            g_settings.fps_target = val;
+            LOG("[test] frame rate -> %d at frame %ld\n", val, at);
+        }
+    }
     pace_frame();  // (pace.c: the game's 30 fps mode when frames don't fit 60)
     extern void input_frame(uint64_t frame);
     input_frame(total_frames);
@@ -1652,6 +1736,8 @@ static void present_hooks(void) {
     fnprof_frame(total_frames);
     extern void reboot_test_frame(uint64_t frame);  // runtime/main.c (LARECOMP_REBOOT_AT)
     reboot_test_frame(total_frames);
+    extern void audio_test_frame(uint64_t frame);  // runtime/services/audio.c (LARECOMP_AUDIO_OUTPUT_AT)
+    audio_test_frame(total_frames);
     extern void cheats_frame(uint64_t frame);
     cheats_frame(total_frames);
     extern void vk_level_change_check(void);
@@ -1716,6 +1802,7 @@ static void exit_after_shot(void) {
         backend_quit();
         validation_exit();
     }
+    crash_detect_clean_exit();
     _exit(0);
 }
 
@@ -1760,6 +1847,10 @@ void ui_window_init(void) {
     atexit(quick_exit_handler);
     settings_load();
     input_apply_background();  // controllers in the background: "Allow background inputs" (Controls tab)
+#ifdef __ANDROID__
+    // SDL maps both hints to USER_LANDSCAPE, which can honor Android's portrait rotation lock.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
     input_load_user_mappings();
     int win_w = 1280, win_h = 720;

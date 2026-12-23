@@ -2,7 +2,7 @@
 
 The layout of one save slot, mapped on game version 1.0.0. As far as we know 1.0.1 and 1.1.0 use the same layout
 (1.0.1 changed one function in the save loader, not the format). Code addresses are v1.0.0 offsets in the `main` module (`main+0x...`). For other versions, look them up in `runtime/game_addresses/`. Our
-reading and writing of saves is in `runtime/services/fs.c` and is covered by `tools/test_save.py`.
+reading and writing of saves is in `runtime/services/fs.c` and is covered by `builder/crates/repotests/tests/native_tests.rs`.
 
 How sure each entry is:
 

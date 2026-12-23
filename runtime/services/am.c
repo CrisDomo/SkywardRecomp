@@ -148,6 +148,9 @@ static Service *new_am_storage(const void *data, uint64_t size) {
 // No applet runs: each one finishes at once (state-changed event signaled, result OK). The controller applet (SS's
 // strap guide at boot, ShowControllerSupport) pops one ControllerSupportResultInfo: 1 player on Npad No1.
 typedef struct { uint32_t id; bool popped; } AmApplet;
+// nn::applet::AppletId (libnx AppletId_LibraryAppletController): 0x0A is Auth, 0x0C is the controller applet. A log of
+// SS shows it starting applet 0xc.
+#define APPLET_ID_CONTROLLER 0x0C
 
 static void applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
     AmApplet *a = s->state;
@@ -157,7 +160,7 @@ static void applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
     case 1: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;            // IsCompleted
     case 10: LOG("[am] library applet %#x started (finishes at once)\n", a->id); break;
     case 101:  // PopOutData
-        if (a->id == 0x0A && !a->popped) {  // controller
+        if (a->id == APPLET_ID_CONTROLLER && !a->popped) {
             uint8_t info[0xC] = {1};        // PlayerCount 1, SelectedId 0 (No1), Result 0
             a->popped = true;
             ipc_return_object(resp, new_am_storage(info, sizeof info));

@@ -325,9 +325,19 @@ static int check_bindless_indexed(void) {
         }
     }
     maxwell_free(s);
+    // SHL R1, R1, 3 and a first TEX.B that writes its colour over R1 (one SSHD shader): the second reads the index from
+    // the copy made at its LDC, which stands before the first TEX.B's write
+    uint64_t twice[] = {shl_imm(1, 1, 3), ldc(4, 1, 2, 0x20, 4), ldc(5, 1, 2, 0x20, 4), tex_b(0, 2, 4), tex_b(6, 2, 5)};
+    s = frag_program(twice);
+    const char *copy = s->msl ? strstr(s->msl, "    r133 = r1;\n") : NULL;
+    const char *first = s->msl ? strstr(s->msl, "switch (r1 >> 3u)") : NULL, *second = first ? strstr(first + 1, "switch (r133 >> 3u)") : NULL;
+    if (!copy || !first || !second || copy > first || s->ntex != BINDLESS_INDEXED_SLOTS || strstr(s->msl, "r132")) {
+        printf("FAIL TEX.B indexed twice: %s\n", s->msl ? "not from a copy of the index" : s->error);
+        bad++;
+    }
+    maxwell_free(s);
     uint64_t addr_mov[] = {mov32i(1, 0x8), ldc(4, 1, 2, 0x20, 4), tex_b(0, 2, 4), 0};
     uint64_t shl2[] = {shl_imm(1, 0, 2), ldc(4, 1, 2, 0x20, 4), tex_b(0, 2, 4), 0};
-    uint64_t rewritten[] = {shl_imm(1, 0, 3), ldc(4, 1, 2, 0x20, 4), mov32i(1, 0), tex_b(0, 2, 4), 0};
     uint64_t cbuf3[] = {shl_imm(1, 0, 3), ldc(4, 1, 3, 0x20, 4), tex_b(0, 2, 4), 0};
     uint64_t below[] = {shl_imm(1, 0, 3), ldc(4, 1, 2, 0x18, 4), tex_b(0, 2, 4), 0};
     uint64_t lz[] = {shl_imm(1, 0, 3), ldc(4, 1, 2, 0x20, 4), tex_b(0, 2, 4) | 1ull << 37, 0};
@@ -336,7 +346,6 @@ static int check_bindless_indexed(void) {
     uint64_t aoffi[] = {shl_imm(1, 0, 3), ldc(4, 1, 2, 0x20, 4), tex_b(0, 2, 4) | 1ull << 36, 0};
     bad += refused("address is not a SHL", addr_mov);
     bad += refused("SHL by 2 (not an 8-byte table)", shl2);
-    bad += refused("address register rewritten after the LDC", rewritten);
     bad += refused("constant buffer 3", cbuf3);
     bad += refused("offset below the table (0x18)", below);
     bad += refused("explicit LOD", lz);

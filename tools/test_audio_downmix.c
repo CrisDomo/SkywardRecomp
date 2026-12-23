@@ -81,6 +81,39 @@ int main(void) {
     audio_downmix_stereo(none, 0, out);
     case_ok("0 inputs silent", out[0], out[1], 0.0f, 0.0f);
 
+    // A 6-input sink on a 5.1 stream (SKY-84): each slot passes unmixed in FL FR FC LFE BL BR order, scaled and clamped.
+    float six_out[6];
+    audio_sink_6(six, six_out);
+    for (int c = 0; c < 6; c++) assert(near(six_out[c], scaled(1000.f * (c + 1))));
+    printf("%-28s FL %+.5f BR %+.5f\n", "5.1 slots pass through", six_out[0], six_out[5]);
+    float hot6_out[6];
+    float over6[6] = {40000, 40000, 40000, 40000, 40000, 40000}, under6[6] = {-40000, -40000, -40000, -40000, -40000, -40000};
+    audio_sink_6(over6, hot6_out);  // (a slot past full scale clamps by itself: nothing is summed on a 5.1 stream)
+    for (int c = 0; c < 6; c++) assert(hot6_out[c] == 1.0f);
+    audio_sink_6(under6, hot6_out);
+    for (int c = 0; c < 6; c++) assert(hot6_out[c] == -1.0f);
+    audio_sink_6(none, hot6_out);  // (a 5.1 stream keeps the LFE and the centre apart: no fold)
+    assert(near(hot6_out[3], scaled(4000)) && near(hot6_out[2], scaled(3000)));
+
+    // A 6-input sink on a 7.1 stream (SKY-84): front, centre and LFE pass; the surround pair feeds side and rear at 0.707.
+    float eight[8];
+    audio_sink_8(six, eight);
+    assert(near(eight[0], scaled(1000)) && near(eight[1], scaled(2000)) && near(eight[2], scaled(3000)) &&
+           near(eight[3], scaled(4000)));
+    assert(near(eight[4], scaled(0.707f * 5000)) && near(eight[6], eight[4]));  // BL = SL
+    assert(near(eight[5], scaled(0.707f * 6000)) && near(eight[7], eight[5]));  // BR = SR
+    printf("%-28s BL %+.5f SL %+.5f\n", "7.1 surround split", eight[4], eight[6]);
+    audio_sink_8(over6, eight);
+    for (int c = 0; c < 8; c++) assert(fabsf(eight[c]) <= 1.0f);
+
+    // Mono output: both ears the mean of the two; one side alone is halved, never summed past full scale.
+    float m[2] = {0.8f, -0.2f};
+    audio_mono(m);
+    case_ok("mono = mean of L R", m[0], m[1], 0.3f, 0.3f);
+    float m2[2] = {1.0f, 1.0f};
+    audio_mono(m2);
+    assert(m2[0] == 1.0f && m2[1] == 1.0f);
+
     puts("audio downmix: ok");
     return 0;
 }

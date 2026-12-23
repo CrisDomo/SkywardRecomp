@@ -1,4 +1,4 @@
-// (tools/test_shader_index.py) included after shader_prep.c's index section
+// (builder/crates/repotests/tests/shader_fixtures.rs) included after shader_prep.c's index section
 #include <assert.h>
 
 size_t rt_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen) {

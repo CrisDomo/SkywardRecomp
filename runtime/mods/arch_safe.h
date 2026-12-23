@@ -11,6 +11,9 @@
 extern "C" {
 #endif
 
+// The reason mods_unpack gives for an archive that is whole but that libarchive can't unpack (RAR5 with a dictionary over
+// 64 MB): another program can, and the launcher installs the folder it makes.
+#define ARCH_NEEDS_UNPACKER "unpack this rar yourself, then choose its folder"
 // Unpack path (zip, 7z or rar, sniffed from its first bytes) into staging_dir. On success staging holds the tree; on
 // failure err is a short plain reason and staging is removed.
 bool mods_unpack(const char *path, const char *staging_dir, const ZipSafeLimits *limits, char *err, size_t err_size);

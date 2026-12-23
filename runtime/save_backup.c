@@ -13,6 +13,7 @@
 #include "paths.h"
 #include "platform.h"
 #include "save_emu.h"
+#include "save_mode.h"  // which save set a run uses: save/ or rando/<seed>/save/
 
 #ifdef _WIN32
 #include <windows.h>
@@ -72,6 +73,47 @@ static int find_units(const char *base, Unit *out) {
     }
     if (d) closedir(d);
     return n;
+}
+
+// The save set this run uses: "save" (normal) or "rando/<seed>/save" (a randomizer code mod is the game code). A
+// backup, a restore and an import cover that set only; the other sets stay as they are.
+static void current_unit(const char *root, Unit *u) { save_mode_set(root, *u, sizeof(Unit)); }
+
+static void backup_set_name(const char *b, char *out, size_t n) {  // "Normal", a seed title, or ""
+    if (out && n) out[0] = 0;
+    char p[1100];
+    jn(p, sizeof p, b, "save");
+    if (is_dir(p)) {
+        snprintf(out, n, "Normal");
+        return;
+    }
+    jn(p, sizeof p, b, "rando");
+    DIR *d = opendir(p);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char q[1100];
+        snprintf(q, sizeof q, "%s/%s/save", p, e->d_name);
+        if (is_dir(q)) {
+            snprintf(out, n, "%s", e->d_name);
+            break;
+        }
+    }
+    if (d) closedir(d);
+}
+
+// What save set the current run uses, for the Saves page: "Normal" or the seed title.
+void save_backup_current_set(const char *root, char *out, size_t n) { save_mode_label(root, out, n); }
+bool save_backup_current_rando(const char *root) {
+    char set[400];
+    save_mode_set(root, set, sizeof set);
+    return save_mode_is_rando(set);
+}
+bool save_backup_is_randomizer(const char *root, const char *name) {
+    char b[1100], set[96];
+    snprintf(b, sizeof b, "%s/backups/%s", root, name);
+    backup_set_name(b, set, sizeof set);
+    return strncmp(set, "Normal", 7) != 0 && set[0];
 }
 
 static bool fail(char *why, size_t cap, const char *msg, const char *arg) {
@@ -244,7 +286,13 @@ static bool create(const char *root, bool autom, char *name_out, size_t n, char 
     Unit units[MAX_UNITS];
     char dir[1100], part[1100], fin[1100], name[64];
     if (n) name_out[0] = 0;
-    int count = find_units(root, units);
+    current_unit(root, &units[0]);
+    int count = 1;
+    {
+        char up[1100];
+        jn(up, sizeof up, root, units[0]);
+        if (!is_dir(up)) count = 0;
+    }
     if (!count) return autom || fail(why, cap, "There's no save data to back up.%s", "");
     if (autom) {  // an unchanged save is not another backup: compare all kept ones. Names can run ahead of the clock
         int nb = 0;  // when several are made in one second, so "newest by name" isn't necessarily newest by content.
@@ -252,10 +300,10 @@ static bool create(const char *root, bool autom, char *name_out, size_t n, char 
         uint64_t live = units_fp(root, units, count);
         for (int i = 0; i < nb; i++) {
             char b[1100];
-            Unit old_units[MAX_UNITS];
+            char up[1100];
             snprintf(b, sizeof b, "%s/backups/%s", root, names[i]);
-            int old_count = find_units(b, old_units);
-            if (old_count == count && live == units_fp(b, old_units, old_count)) {
+            jn(up, sizeof up, b, units[0]);
+            if (is_dir(up) && live == units_fp(b, units, count)) {
                 for (int j = 0; j < nb; j++) free(names[j]);
                 free(names);
                 return true;  // name_out stays empty: nothing was made
@@ -369,13 +417,21 @@ static bool swap_in(const char *root, const char *from, Unit *units, int count, 
 }
 
 bool save_backup_restore(const char *root, const char *name, char *why, size_t cap) {
-    Unit units[MAX_UNITS];
-    char src[1100];
+    Unit units[1];
+    char src[1100], up[1100];
     if (cap) why[0] = 0;
     if (!valid_name(name)) return fail(why, cap, "That isn't a backup (%s).", name);
     snprintf(src, sizeof src, "%s/backups/%s", root, name);
-    int count = is_dir(src) ? find_units(src, units) : 0;
-    if (!count) return fail(why, cap, "The backup %s has no saves in it.", name);
+    if (!is_dir(src)) return fail(why, cap, "The backup %s has no saves in it.", name);
+    current_unit(root, &units[0]);
+    jn(up, sizeof up, src, units[0]);
+    if (!is_dir(up)) {  // a backup of another save set: restoring it here would put the wrong world's save in place
+        char other[96];
+        backup_set_name(src, other, sizeof other);
+        if (cap) snprintf(why, cap, "This backup holds the %s saves. Switch to that save set (or the normal game) to restore it.", other[0] ? other : "other");
+        return false;
+    }
+    int count = 1;
     char made[64] = "";
     if (!create(root, true, made, sizeof made, why, cap)) return false;  // (what is there now, kept)
     bool ok = swap_in(root, src, units, count, why, cap);
@@ -415,7 +471,7 @@ static bool is_link(const char *path) {
 // refused. shortcut: the game's own save size isn't a constant anywhere in the code, so the save in place is the
 // reference; with none in place any non-empty file is taken.
 // Returns the saves found, -1 when one is refused or can't be copied.
-static int stage_dir(const char *root, const char *dir, const char *slot, const char *stage, char *why, size_t cap) {
+static int stage_dir(const char *root, const char *unit, const char *dir, const char *slot, const char *stage, char *why, size_t cap) {
     int found = 0;
     DIR *d = opendir(dir);
     struct dirent *e;
@@ -436,7 +492,7 @@ static int stage_dir(const char *root, const char *dir, const char *slot, const 
             return -1;
         }
         snprintf(name, sizeof name, "%s", !strcmp(e->d_name, "zelda.sav") ? "savedata0.bin" : e->d_name);
-        snprintf(live, sizeof live, "%s/save/%s/%s", root, slot, name);
+        snprintf(live, sizeof live, "%s/%s/%s/%s", root, unit, slot, name);
         unsigned long long sz = tree_bytes(f), want = tree_bytes(live);
         if (!side) {
             if (!sz || (want && sz != want)) {
@@ -446,7 +502,7 @@ static int stage_dir(const char *root, const char *dir, const char *slot, const 
             }
             found++;
         }
-        snprintf(dst, sizeof dst, "%s/save/%s/%s", stage, slot, name);
+        snprintf(dst, sizeof dst, "%s/%s/%s/%s", stage, unit, slot, name);
         parent_dirs(dst);
         if (!rt_copy_tree(f, dst, why, cap)) return closedir(d), -1;
     }
@@ -455,27 +511,39 @@ static int stage_dir(const char *root, const char *dir, const char *slot, const 
 }
 
 bool save_backup_import(const char *root, const char *src_dir, char *why, size_t cap) {
-    Unit units[MAX_UNITS];
-    char stage[1100], live[1100];
+    Unit units[1];
+    char stage[1100], live[1100], curdir[1100], legacy[1100], rnd[1100];
     if (cap) why[0] = 0;
     if (!is_dir(src_dir)) return fail(why, cap, "%s isn't a folder.", src_dir);
-    int count = find_units(src_dir, units);
+    current_unit(root, &units[0]);
+    const char *cur = units[0];
+    jn(curdir, sizeof curdir, src_dir, cur);
+    jn(legacy, sizeof legacy, src_dir, "save");
+    jn(rnd, sizeof rnd, src_dir, "rando");
+    int count = 0;
+    if (is_dir(curdir)) {
+        count = 1;  // a backup folder of this run's save set: taken as it is
+    } else if (is_dir(legacy) || is_dir(rnd)) {  // a backup of another save set
+        char other[96];
+        backup_set_name(src_dir, other, sizeof other);
+        if (cap) snprintf(why, cap, "This backup holds the %s saves. Switch to that save set (or the normal game) to import it.", other[0] ? other : "other");
+        return false;
+    }
     const char *from = src_dir;
-    if (count && !tree_bytes(src_dir)) count = 0;
-    if (!count) {  // not a backup: save files, put on top of the saves in place
+    if (!count) {  // not a backup: save files, put on top of the saves in place (in this run's save set)
         snprintf(stage, sizeof stage, "%s/backups/.import.partial", root);
         plat_remove_tree(stage);
         mkdirs(stage);
-        jn(live, sizeof live, root, "save");
-        if (is_dir(live) && !copy_unit(root, stage, "save", why, cap)) return plat_remove_tree(stage), false;
-        int n = stage_dir(root, src_dir, "save_0", stage, why, cap);  // (the folder itself: slot save_0)
+        jn(live, sizeof live, root, cur);
+        if (is_dir(live) && !copy_unit(root, stage, cur, why, cap)) return plat_remove_tree(stage), false;
+        int n = stage_dir(root, cur, src_dir, "save_0", stage, why, cap);  // (the folder itself: slot save_0)
         DIR *d = n >= 0 ? opendir(src_dir) : NULL;
         struct dirent *e;
         while (d && (e = readdir(d))) {
             char sub[1100];
             jn(sub, sizeof sub, src_dir, e->d_name);
             if (strncmp(e->d_name, "save_", 5) || !is_dir(sub)) continue;
-            int k = stage_dir(root, sub, e->d_name, stage, why, cap);
+            int k = stage_dir(root, cur, sub, e->d_name, stage, why, cap);
             n = k < 0 ? -1 : n + k;
             if (n < 0) break;
         }
@@ -495,12 +563,11 @@ bool save_backup_import(const char *root, const char *src_dir, char *why, size_t
             /* the folder fallback stages only save_0; copy the live save first so
                its other slots survive the whole-save swap */
             mkdirs(stage);
-            if (is_dir(live) && !copy_unit(root, stage, "save", why, cap))
+            if (is_dir(live) && !copy_unit(root, stage, cur, why, cap))
                 return plat_remove_tree(stage), false;
-            if (stage_dir(root, hits[0].path, "save_0", stage, why, cap) <= 0)
+            if (stage_dir(root, cur, hits[0].path, "save_0", stage, why, cap) <= 0)
                 return plat_remove_tree(stage), fail(why, cap, "No save file in that folder.%s", "");
         }
-        snprintf(units[0], sizeof(Unit), "save");
         count = 1, from = stage;
     }
     char made[64] = "";

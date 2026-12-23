@@ -328,7 +328,8 @@ static void ex_get_track_config(Cpu *c) {
     m->codecpar = p;
     if (p->codec_type == AVMEDIA_TYPE_VIDEO) {
         md_set_str(m, "mime", p->codec_id == AV_CODEC_ID_VP9 ? "video/x-vnd.on2.vp9" :
-                              p->codec_id == AV_CODEC_ID_VP8 ? "video/x-vnd.on2.vp8" : "video/avc");
+                              p->codec_id == AV_CODEC_ID_VP8 ? "video/x-vnd.on2.vp8" :
+                              p->codec_id == AV_CODEC_ID_AV1 ? "video/av01" : "video/avc");
         md_set_int(m, "width", p->width);
         md_set_int(m, "height", p->height);
         // The guest paces pictures with this integer. NTSC rates are
@@ -548,16 +549,43 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
 bool renderer_upload_nv12(NvnTexture *t, const void *nv12, uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off);
 bool nvn_texture_known(const void *p);  // (runtime/nvn/objects.c: a live host texture)
 
+// AV1 on the CPU: dav1d's FFmpeg decoder (libdav1d; libaom-av1 where only that is built in). FFmpeg's own "av1"
+// decoder is a hardware-context wrapper and cannot decode on the CPU, so it is never picked here.
+static const AVCodec *av1_cpu_decoder(void) {
+    const AVCodec *codec = avcodec_find_decoder_by_name("libdav1d");
+    if (!codec) codec = avcodec_find_decoder_by_name("libaom-av1");
+    return codec;
+}
+
+// The AV1 CPU decoder in this build (the menu's option row, availability).
+int movie_av1_cpu_available(void) { return av1_cpu_decoder() != NULL; }
+
 static void dec_configure(Cpu *c) {
     Decoder *d = self_state(c);
     MediaData *m = md(c->x[1]);
     AVCodecParameters *p = m->codecpar;
     if (!p) { LOG("[movie] Configure without codec parameters\n"); c->x[0] = 1; return; }
-    const AVCodec *codec = avcodec_find_decoder(p->codec_id);
+    const AVCodec *codec;
+    if (p->codec_id == AV_CODEC_ID_AV1) {
+        if (!g_settings.movie_av1) {
+            LOG("[movie] AV1 video: the AV1 CPU setting is off\n");
+            c->x[0] = 1;
+            return;
+        }
+        codec = av1_cpu_decoder();
+        if (!codec) {
+            LOG("[movie] AV1 video: no CPU AV1 decoder in this FFmpeg build (libdav1d / libaom-av1)\n");
+            c->x[0] = 1;
+            return;
+        }
+    } else {
+        codec = avcodec_find_decoder(p->codec_id);
+    }
+    if (!codec) { LOG("[movie] no decoder for codec %d\n", (int)p->codec_id); c->x[0] = 1; return; }
     d->ctx = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(d->ctx, p);
-    d->ctx->thread_count = 4;
-    if (avcodec_open2(d->ctx, codec, NULL) < 0) { LOG("[movie] cannot open decoder\n"); c->x[0] = 1; return; }
+    d->ctx->thread_count = p->codec_id == AV_CODEC_ID_AV1 ? 8 : 4;
+    if (avcodec_open2(d->ctx, codec, NULL) < 0) { LOG("[movie] cannot open decoder %s\n", codec->name); c->x[0] = 1; return; }
     d->frame = av_frame_alloc();
     d->pkt = av_packet_alloc();
     d->video = p->codec_type == AVMEDIA_TYPE_VIDEO;

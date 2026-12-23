@@ -1,6 +1,7 @@
 // Skyward Sword HD cheats (Issue #23): RAM writes once per presented frame (runtime/nvn/*/present_hooks) and the
-// code patches tools/patches.py emits. game_in_play() (runtime/hle/warp.c) now says whether the game scene is up, but the
-// writes do not ask it yet, so the menu's settings are the only guard; every write is to the game's own save state in BSS, which a save load refills.
+// code patches builder/crates/sem/src/patches.rs emits. game_in_play() (runtime/hle/warp.c) now says whether the game scene is up, but the
+// writes do not ask it yet. Hearts and rupees are the game's save state, which a save load refills; the rest are fields of
+// an actor and go only into that actor (runtime/hle/ss_cheats.h).
 #include "../game_addresses.h"
 #include <math.h>
 #include <stdint.h>
@@ -10,6 +11,7 @@
 #include "option_rows.h"
 
 #include "../hle/ss_cheats.h"
+#include "../crash_detect.h"
 
 extern "C" {
 #include "../settings.h"
@@ -32,19 +34,35 @@ extern "C" void cheats_frame(uint64_t frame) {
         uint16_t hp = ram<uint16_t>(GA(SS_RAM_HEARTS_CUR));
         if (hp > 0 && hp < SS_HEARTS_FULL) ram<uint16_t>(GA(SS_RAM_HEARTS_CUR)) = SS_HEARTS_FULL;
     }
-    if (g_settings.cheat_stamina && GA(SS_RAM_STAMINA)) ram<uint32_t>(GA(SS_RAM_STAMINA)) = SS_STAMINA_FULL;
     if (g_settings.cheat_rupees && GA(SS_RAM_RUPEES)) ram<uint16_t>(GA(SS_RAM_RUPEES)) = SS_RUPEES_MAX;
-    if (g_settings.cheat_loftwing) {
-        if (GA(SS_RAM_LOFTWING_A)) ram<uint8_t>(GA(SS_RAM_LOFTWING_A)) = SS_LOFTWING_FULL;
-        if (GA(SS_RAM_LOFTWING_B)) ram<uint16_t>(GA(SS_RAM_LOFTWING_B)) = SS_LOFTWING_FULL;
+    // (fields of an actor: ss_actor_is, ss_field_set)
+    if (ss_actor_is(GA(SS_RAM_PLAYER), GA(SS_PLAYER_VTABLE))) {
+        if (g_settings.cheat_stamina) ss_field_set(GA(SS_RAM_STAMINA), SS_STAMINA_FULL, 4);
+        if (g_settings.cheat_skyward_strike) {
+            ss_field_set(GA(SS_RAM_SKYWARD_A), SS_SKYWARD_A, 2);
+            ss_field_set(GA(SS_RAM_SKYWARD_B), SS_SKYWARD_B, 1);
+            ss_field_set(GA(SS_RAM_SKYWARD_C), SS_SKYWARD_C, 1);
+        }
+        if (g_settings.cheat_moonjump && ss_moonjump(input_buttons())) {
+            const float rise = SS_MOONJUMP_RISE;
+            uint32_t bits;
+            memcpy(&bits, &rise, sizeof bits);
+            ss_field_set(GA(SS_RAM_MOONJUMP_Y), bits, 4);
+        }
     }
-    if (g_settings.cheat_skyward_strike) {
-        if (GA(SS_RAM_SKYWARD_A)) ram<uint16_t>(GA(SS_RAM_SKYWARD_A)) = SS_SKYWARD_A;
-        if (GA(SS_RAM_SKYWARD_B)) ram<uint8_t>(GA(SS_RAM_SKYWARD_B)) = SS_SKYWARD_B;
-        if (GA(SS_RAM_SKYWARD_C)) ram<uint8_t>(GA(SS_RAM_SKYWARD_C)) = SS_SKYWARD_C;
+    if (g_settings.cheat_loftwing && GA(SS_BIRD_PTR)) {
+        const uint64_t bird = ram<uint64_t>(GA(SS_BIRD_PTR));
+        if (ss_actor_is(bird, GA(SS_BIRD_VTABLE))) ss_field_set(bird + SS_BIRD_CHARGES, SS_LOFTWING_FULL, 2);
     }
-    if (g_settings.cheat_moonjump && GA(SS_RAM_MOONJUMP_Y) && ss_moonjump(input_buttons()))
-        ram<float>(GA(SS_RAM_MOONJUMP_Y)) = SS_MOONJUMP_RISE;
+    // (for the crash report)
+    char cf[8] = "";
+    if (g_settings.cheat_hearts) strcat(cf, "H");
+    if (g_settings.cheat_rupees) strcat(cf, "R");
+    if (g_settings.cheat_stamina) strcat(cf, "S");
+    if (g_settings.cheat_loftwing) strcat(cf, "L");
+    if (g_settings.cheat_skyward_strike) strcat(cf, "W");
+    if (g_settings.cheat_moonjump) strcat(cf, "M");
+    crash_detect_cheats(cf);
 }
 
 extern "C" void cheats_draw(float scale) {

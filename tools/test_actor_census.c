@@ -1,4 +1,4 @@
-// The pure dynamic-object draw census classifier: tools/test_actor_census.py compiles this with cc and runs it.
+// The pure dynamic-object draw census classifier: builder/crates/repotests/tests/ctests.rs compiles this with cc and runs it.
 // No GPU, no Vulkan, no game files.
 #include <math.h>
 #include <stdio.h>

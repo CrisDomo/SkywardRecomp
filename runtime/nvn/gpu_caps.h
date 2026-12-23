@@ -7,7 +7,7 @@
 
 // The graphics engines the renderer can offer, one row each: identity, menu name, whether this device can run it and,
 // when it can't, why. Pure data and lookups: no Vulkan, no Metal, no OS types, so every OS builds and tests it
-// (tools/test_gpu_caps.py). The renderer, the menu and the log read the table instead of re-deriving "is this FSR? is
+// (builder/crates/repotests/tests/source_rules.rs). The renderer, the menu and the log read the table instead of re-deriving "is this FSR? is
 // this DLSS?" at each site.
 //
 // The first seven ids are the stored UPSCALE_* values, so a saved Settings.upscaler is a GpuEngine and the table
@@ -88,7 +88,7 @@ int gpu_caps_best_temporal(void);
 const char *gpu_caps_name(GpuEngine id);       // the row's display name, or "" without a row
 const char *gpu_caps_key(GpuEngine id);        // the row's ini value name, or "" without a row
 const char *gpu_caps_reason_text(GpuWhy why);  // never NULL or empty
-GpuWhy gpu_why_of_dlss(DlssWhy why);           // DLSS's own reason as the table's (pure: tools/test_gpu_caps.py)
+GpuWhy gpu_why_of_dlss(DlssWhy why);           // DLSS's own reason as the table's (pure: builder/crates/repotests/tests/source_rules.rs)
 
 // The value to use on this OS: on macOS a Vulkan-only id (FSR 1 / 3.1, DLSS, DLAA, the planned engines) becomes
 // GPU_ENGINE_METALFX, the OS's own non-bilinear upscaler; every other OS keeps the id. A value saved on another OS

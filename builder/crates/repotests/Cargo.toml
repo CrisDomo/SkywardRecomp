@@ -1,0 +1,16 @@
+[package]
+name = "skyward-repotests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The repo's own tests that were Python scripts (tools/test_*.py): compile-and-run C checks, source checks and
+# build wiring checks. Test-only crate (never shipped); `regex` reads the sources like the former scripts did.
+# Run with `cargo test -p skyward-repotests`.
+
+[dependencies]
+flate2 = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+regex = "1"

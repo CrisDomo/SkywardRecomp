@@ -12,7 +12,7 @@ enum { SHELL_PAGE_NEEDS_GAME = 1 << 0 };  // greyed out on the start screen
 enum {
     SHELL_ICON_NONE, SHELL_ICON_VIDEO, SHELL_ICON_AUDIO, SHELL_ICON_GAMEPAD, SHELL_ICON_SLIDER,
     SHELL_ICON_SAVE, SHELL_ICON_MOD, SHELL_ICON_EXIT, SHELL_ICON_FOLDER, SHELL_ICON_WRENCH, SHELL_ICON_HEART,
-    SHELL_ICON_TEX, SHELL_ICON_FX,
+    SHELL_ICON_TEX, SHELL_ICON_FX, SHELL_ICON_MOUSE, SHELL_ICON_GYRO,
 };
 enum { SHELL_CHROME_CLOSE = 1, SHELL_CHROME_BACK = 2 };
 
@@ -24,6 +24,9 @@ typedef struct {
     ShellBuildFn build;
     int flags;
     int legacy_id;      // the old numeric tab id (test hooks); -1 = none
+    const char *group;  // the rail entry it sits under, and the title; NULL: its own entry (label). A group of more than
+                        // one page shows them as tabs above the page (ZL / ZR switch them)
+    int group_icon;     // the group's rail icon (SHELL_ICON_NONE: the first page's)
 } ShellPage;
 
 void shell_pages_reset(unsigned surface);
@@ -42,7 +45,12 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
 // Search: filters the option rows of the open page (label and description, case-insensitive substring).
 bool shell_search_match(const char *label, const char *desc);
 void shell_search_clear(void);
+// One of the rail's icons, drawn by the same primitives (the Controls page's domain tabs use it).
+struct ImDrawList;
+struct ImVec2;
+void shell_icon(void *dl, int icon, float cx, float cy, float r, unsigned int col);
 bool shell_took_back(void);  // Esc went to the search box this frame: the caller must not close the window too
+void shell_page_takes_left(void);  // called by a page's build fn: Left moves inside it next frame, not to the rail
 void shell_note_back(void);  // a page used the back key itself (a confirm step): don't close the window too
 
 // ---- focus manager (option_rows.mm's public opt_* functions delegate to these)
@@ -60,3 +68,10 @@ int sf_focused(void);
 void sf_want_first(bool on);
 void sf_request_rail(void);                     // Up from the page's top row goes back to the rail
 void sf_debug_forget(void);                     // (test) the next Down is checked as the first one
+
+// A page owns the left stick for this frame: launcher.mm / menu.mm then do NOT turn the stick into nav keys
+// (ImGuiKey_GamepadDpad* and ImGuiKey_GamepadLStick*) while the page is open. Calibrate sticks claims so the preview
+// reads the live stick (input_raw_sticks) without the focus following the stick. Called from the page's build fn each
+// frame it owns the stick; the claim times out after a frame of no call.
+void sf_pad_claim_stick(void);
+bool sf_pad_stick_claimed(void);  // the gate: an event handler asks before synthesizing nav keys from the stick

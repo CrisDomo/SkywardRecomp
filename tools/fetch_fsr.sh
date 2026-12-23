@@ -2,7 +2,7 @@
 # tools/fetch_fsr.sh [folder]: AMD's signed FSR 3.1 / 4 DLLs for the Vulkan upscaler (runtime/nvn/vulkan/fsr.c), from
 # the pinned FidelityFX SDK v2.4.0 (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, MIT, the same tag as
 # third_party/fidelityfx), each file's sha256 checked. Into <folder> (default build/, next to the dev exe, where fsr.c
-# looks); make dist ships them from there. AMD ships Windows x64 DLLs only: no Linux or ARM64 build.
+# looks for local dev builds; the release does not ship them: players download AMD's DLLs themselves. AMD ships Windows x64 DLLs only: no Linux or ARM64 build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${1:-build}

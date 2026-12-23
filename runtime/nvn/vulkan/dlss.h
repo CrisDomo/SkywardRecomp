@@ -3,7 +3,7 @@
 
 // Optional NVIDIA DLSS / DLAA engine on the shared temporal chain (SKY-28). NVIDIA's NGX SDK is only compiled in when
 // a build points LARECOMP_NGX_SDK at it; the DLSS runtimes (nvngx_dlss.dll and Frame Generation's nvngx_dlssg.dll, Linux
-// libnvidia-ngx-dlss*.so.*; the x86-64 releases ship them, tools/fetch_ngx.sh) are loaded from LARECOMP_VK_DLSS_DIR, the
+// libnvidia-ngx-dlss*.so.*) are downloaded by the player and loaded from LARECOMP_VK_DLSS_DIR, the
 // exe's folder or the data folder. Without any of those, nothing here runs.
 #include <vulkan/vulkan.h>
 

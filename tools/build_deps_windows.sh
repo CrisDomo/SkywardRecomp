@@ -23,15 +23,27 @@ unpack() { rm -rf "$S/$2" && mkdir -p "$S/$2" && tar -xf "$S/$1" -C "$S/$2" --st
 
 fetch https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
       8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e ffmpeg-9.0.2.tar.xz
+fetch https://github.com/videolan/dav1d/archive/refs/tags/1.5.4.tar.gz \
+      a1d5b63d2d38ec9bd03acf643caa51fa22edd1e89c5a109c4807717216bbec07 dav1d-1.5.4.tar.gz
+
+# dav1d (BSD-2-Clause): the CPU AV1 decoder FFmpeg's libdav1d decoder uses (shared: libdav1d.dll ships with the zip).
+if [ ! -f "$P/lib/pkgconfig/dav1d.pc" ]; then
+    unpack dav1d-1.5.4.tar.gz dav1d
+    (cd "$S/dav1d" && meson setup build --prefix="$P" --libdir=lib --buildtype=release --default-library=shared \
+        -Denable_tools=false -Denable_tests=false -Denable_examples=false -Db_ndebug=true \
+        && ninja -C build install)
+    cp "$S/dav1d/COPYING" "$P/dav1d-COPYING"
+fi
 
 if [ ! -f "$P/lib/libavcodec.dll.a" ]; then
     unpack ffmpeg-9.0.2.tar.xz ffmpeg
-    (cd "$S/ffmpeg" && ./configure --prefix="$NEUTRAL" --cc=clang --cxx=clang++ --arch=x86_64 --target-os=mingw32 \
+    (cd "$S/ffmpeg" && PKG_CONFIG_PATH="$P/lib/pkgconfig" ./configure --prefix="$NEUTRAL" --cc=clang --cxx=clang++ --arch=x86_64 --target-os=mingw32 \
         --enable-shared --disable-static \
         --disable-autodetect --disable-programs --disable-doc --disable-network --disable-avdevice --disable-avfilter \
         --disable-swresample --disable-everything \
         --enable-protocol=file --enable-demuxer=matroska,mov,image2,image_jpeg_pipe,image_png_pipe \
-        --enable-decoder=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png --enable-parser=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png \
+        --enable-libdav1d --enable-decoder=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png,libdav1d \
+        --enable-parser=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png,av1 \
         && make -j"$JOBS" && rm -rf "$S/ffmpeg-root" && make install DESTDIR="$S/ffmpeg-root")
     cp -R "$S/ffmpeg-root$NEUTRAL"/. "$P"/
     sed -i "s|$NEUTRAL|$P|g" "$P"/lib/pkgconfig/lib{avformat,avcodec,avutil,swscale}.pc  # (pkg-config: the real place)

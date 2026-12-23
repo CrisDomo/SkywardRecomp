@@ -1,4 +1,4 @@
-// Checks for the HUD/scene boundary census classifier (no GPU, no game files). tools/test_hud_census.py compiles and
+// Checks for the HUD/scene boundary census classifier (no GPU, no game files). builder/crates/repotests/tests/ctests.rs compiles and
 // runs this against runtime/nvn/vulkan/hud_census.c.
 #include "nvn/vulkan/hud_census.h"
 

@@ -80,7 +80,7 @@
     },
     {
       "id": "upscaler", "label": "Upscaling", "group": "Graphics",
-      "help": "How the picture is scaled to your window. Sharp is AMD FSR 1 on Windows and Linux, MetalFX on a Mac.",
+      "help": "How the picture is scaled to your window. Sharp is AMD FSR 1 on Windows and Linux, MetalFX on a Mac. AMD FSR 3.1 / 4 and NVIDIA DLSS are installed from the in-game menu (F1, Graphics).",
       "choices": [
         { "label": "Auto", "set": { "upscaler": "auto" } },
         { "label": "Sharp", "set": { "upscaler": "fsr1" } },

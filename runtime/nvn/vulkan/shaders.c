@@ -242,15 +242,42 @@ static const char *builtin_src(const char *name, int *stage) {
                "  uv = pc.crop.xy + u * pc.crop.zw;\n"
                "}\n";
     }
+    // The game picture into the window. Above 1x a picture larger than the window (Internal resolution 3x / 4x: up to
+    // 10320x4320 into a 3440x1440 window) is averaged over each window pixel's whole footprint: one bilinear tap reads a
+    // 2x2 block, which is the right average at exactly 2x but point sampling at 3x (8 of 9 texels skipped) and 12 of 16
+    // skipped at 4x - edges and fine detail shimmered and flickered as the camera moved. The footprint comes from the uv
+    // derivatives (constant over the fullscreen triangle) and is kept inside the crop (Dynamic: the contents' part);
+    // at most 16 texels a side. Not smaller than the window: the single bilinear tap, as before.
     if (!strcmp(name, "present.frag")) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
-               "layout(push_constant) uniform F { layout(offset = 32) vec4 pf; };\n"  // (the screen filter)
+               "layout(push_constant) uniform F { layout(offset = 16) vec4 crop; vec4 pf; };\n"  // (crop; the screen filter)
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
                "void main() {\n"
-               "  vec3 c = texture(t, uv).rgb;\n"
+               "  vec2 ts = vec2(textureSize(t, 0));\n"
+               "  vec2 fp = vec2(abs(dFdx(uv.x)) + abs(dFdy(uv.x)), abs(dFdx(uv.y)) + abs(dFdy(uv.y))) * ts;\n"
+               "  vec3 c;\n"
+               "  if (fp.x <= 1.05 && fp.y <= 1.05) {\n"
+               "    c = texture(t, uv).rgb;\n"
+               "  } else {\n"
+               "    vec2 h = max(fp, vec2(1.0)) * 0.5, q = uv * ts;\n"
+               "    vec2 c0 = min(crop.xy, crop.xy + crop.zw) * ts, c1 = max(crop.xy, crop.xy + crop.zw) * ts;\n"
+               "    vec2 lo = clamp(q - h, c0, c1), hi = clamp(q + h, c0, c1);\n"
+               "    ivec2 a = ivec2(floor(lo)), b = min(ivec2(ceil(hi)) - 1, a + 15);\n"
+               "    ivec2 mx = ivec2(ts) - 1;\n"
+               "    vec3 sum = vec3(0.0);\n"
+               "    float ws = 0.0;\n"
+               "    for (int y = a.y; y <= b.y; y++) {\n"
+               "      float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));\n"
+               "      for (int x = a.x; x <= b.x; x++) {\n"
+               "        float w = wy * (min(hi.x, float(x + 1)) - max(lo.x, float(x)));\n"
+               "        if (w > 0.0) { sum += texelFetch(t, clamp(ivec2(x, y), ivec2(0), mx), 0).rgb * w; ws += w; }\n"
+               "      }\n"
+               "    }\n"
+               "    c = ws > 0.0 ? sum / ws : texture(t, uv).rgb;\n"
+               "  }\n"
                SCREEN_FILTER_SRC("vec3")
                "  o = vec4(c, 1.0);\n"
                "}\n";

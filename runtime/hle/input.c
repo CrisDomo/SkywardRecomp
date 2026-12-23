@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "warp_test.h"
 #include "../hle.h"
 #include "../nvn/nvn.h"
 #include "../nvn/renderer.h"
@@ -17,10 +18,15 @@
 #include "../stick.h"
 #include "../motion.h"
 #include "sixaxis_motion.h"
+#include "gyro_bias.h"  // the pad's resting gyro bias, kept right while it rests (runtime/hle/gyro_bias.h)
+#include "../bridge.h"
 #include "../dsu.h"
+#include "../dolphinbar_map.h"
 #include "../input_bind.h"
 #include "zr_tap.h"
 #include "mouse_sword.h"
+#include "../freecam.h"
+#include "../kb_stick.h"
 #include "../rumble.h"
 #include "../hd_rumble.h"
 #include "../led.h"
@@ -88,11 +94,14 @@ static RumbleValue rumble_values[2];
 static bool rumble_allowed = true;
 static _Atomic uint64_t rumble_frame_ms;
 static uint16_t rumble_last_lo, rumble_last_hi;
+static uint16_t rumble_smooth_lo, rumble_smooth_hi;  // what SDL is given, one frame behind the game's step
+static uint64_t rumble_smooth_ms;
 static uint64_t rumble_last_ms;
 static bool rumble_warned;
 // RenHDrum (hd_rumble.h) gets the guest's values as they come, except while the poll below holds output back.
 static _Atomic bool hd_muted;
 
+static void rumble_log(uint64_t now, int side, const RumbleValue *v);  // (defined below the poll)
 static void rumble_clear(void) {
     SDL_LockSpinlock(&rumble_lock);
     memset(rumble_values, 0, sizeof rumble_values);
@@ -105,6 +114,7 @@ void input_rumble_send(uint32_t h, const RumbleValue *v) {
     bool forward = rumble_allowed && !atomic_load(&hd_muted);
     if (rumble_allowed) rumble_values[side] = *v;
     SDL_UnlockSpinlock(&rumble_lock);
+    rumble_log(SDL_GetTicks(), side, v);
     if (forward) hd_rumble_vibration(side, v->low_amp, v->low_hz, v->high_amp, v->high_hz);
 }
 RumbleValue input_rumble_get(uint32_t h) {
@@ -128,6 +138,19 @@ bool input_rumble_permitted(void) {
     SDL_UnlockSpinlock(&rumble_lock);
     return allowed;
 }
+// LARECOMP_RUMBLE_LOG=<file>: every rumble value the game sends (ms, side, low amp, low Hz, high amp, high Hz), the
+// stream the smoothing is tuned against. Logged at the guest command, before any host policy (a scripted run never
+// vibrates the pad, but its values are still what the game asked for). Off unless the variable is set.
+static void rumble_log(uint64_t now, int side, const RumbleValue *v) {
+    static FILE *f = (FILE *)-1;
+    if (f == (FILE *)-1) {
+        const char *p = getenv("LARECOMP_RUMBLE_LOG");
+        f = p && *p ? fopen(p, "w") : NULL;
+    }
+    if (!f) return;
+    fprintf(f, "%llu %d %.3f %.1f %.3f %.1f\n", (unsigned long long)now, side, v->low_amp, v->low_hz, v->high_amp, v->high_hz);
+    fflush(f);
+}
 void input_rumble_poll(void) {
     uint64_t now = SDL_GetTicks();
     uint64_t last_frame = atomic_load(&rumble_frame_ms);
@@ -148,6 +171,13 @@ void input_rumble_poll(void) {
     }
     SDL_UnlockSpinlock(&rumble_lock);
     if (hd_rumble_active(pad)) lo = hi = 0;  // RenHDrum drives this pad (HD Rumble): SDL's rumble would fight it
+    // SDL takes the value as a step; the game streams its own envelope (runtime/rumble.h). One short one-pole, the same
+    // for the 100 ms renew below (a target already reached is no step).
+    const float dt = rumble_smooth_ms ? (float)(now - rumble_smooth_ms) / 1000.0f : 1.0f / 60.0f;
+    rumble_smooth_ms = now;
+    rumble_smooth_lo = rumble_smooth_step(rumble_smooth_lo, lo, dt);
+    rumble_smooth_hi = rumble_smooth_step(rumble_smooth_hi, hi, dt);
+    lo = rumble_smooth_lo, hi = rumble_smooth_hi;
     if (pad && (lo != rumble_last_lo || hi != rumble_last_hi ||
                 ((lo || hi) && now - rumble_last_ms >= 100))) {
         if (!SDL_RumbleGamepad(pad, lo, hi, (lo || hi) ? 250 : 0) && !rumble_warned) {
@@ -164,6 +194,7 @@ void input_rumble_stop(void) {  // UI thread: also called before normal app exit
     hd_rumble_silence();
     if (pad) SDL_RumbleGamepad(pad, 0, 0, 0);
     rumble_last_lo = rumble_last_hi = 0;
+    rumble_smooth_lo = rumble_smooth_hi = 0, rumble_smooth_ms = 0;  // (no ramp out of a stopped motor)
 }
 bool input_pad_hd_rumble(void) { return hd_rumble_active(pad); }  // RenHDrum drives the game's controller
 void input_rumble_shutdown(void) {  // UI thread, every exit path while playing (the window closed, the guest quit)
@@ -244,10 +275,12 @@ static void recompute_keyboard(void) {
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (held_key(g_bind_key[i])) b |= 1ull << i;
     key_buttons = b;
-    key_lx = (held_key(g_bind_key[BIND_LS_RIGHT]) - held_key(g_bind_key[BIND_LS_LEFT])) * 32767;
-    key_ly = (held_key(g_bind_key[BIND_LS_UP]) - held_key(g_bind_key[BIND_LS_DOWN])) * 32767;
-    key_rx = (held_key(g_bind_key[BIND_RS_RIGHT]) - held_key(g_bind_key[BIND_RS_LEFT])) * 32767;
-    key_ry = (held_key(g_bind_key[BIND_RS_UP]) - held_key(g_bind_key[BIND_RS_DOWN])) * 32767;
+    // Two keys held make a diagonal: scale it onto the unit circle (runtime/kb_stick.h).
+    const kb_stick_xy ls = kb_stick_pair(held_key(g_bind_key[BIND_LS_RIGHT]) - held_key(g_bind_key[BIND_LS_LEFT]),
+                                         held_key(g_bind_key[BIND_LS_UP]) - held_key(g_bind_key[BIND_LS_DOWN]));
+    const kb_stick_xy rs = kb_stick_pair(held_key(g_bind_key[BIND_RS_RIGHT]) - held_key(g_bind_key[BIND_RS_LEFT]),
+                                         held_key(g_bind_key[BIND_RS_UP]) - held_key(g_bind_key[BIND_RS_DOWN]));
+    key_lx = ls.x, key_ly = ls.y, key_rx = rs.x, key_ry = rs.y;
 }
 
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
@@ -284,6 +317,28 @@ static void recompute_pad(void) {
 // Motion controls (SKY-64, runtime/motion.h): the pad's gyro read in recompute_pad; a swing becomes a short right-stick
 // flick, the same output the mouse's flick gives the game. UI thread writes, game thread reads (fill_state).
 static struct { bool sensor; } gyro;
+// The pad's gyro bias (runtime/hle/gyro_bias.h): "Calibrate motion" seeds it, stillness keeps it right afterwards (a
+// bias drifts with temperature, and a pad with no calibration report starts anywhere). UI thread, like the read below.
+static GyroBias gyro_bias_state;
+static float gyro_bias_seeded[3];
+static bool gyro_bias_have_seed;
+static uint64_t gyro_bias_t;
+// Seeds from "Calibrate motion" when that setting changed (the Controls tab writes it, then settings_save), then applies
+// the tracked bias. track = false for the SixAxis read: the gyro poll below owns the tracking for both.
+static void gyro_debias(const float in[3], bool track, const float accel_g[3], float out[3]) {
+    if (!gyro_bias_have_seed || memcmp(gyro_bias_seeded, g_settings.motion_bias, sizeof gyro_bias_seeded)) {
+        memcpy(gyro_bias_seeded, g_settings.motion_bias, sizeof gyro_bias_seeded);
+        gyro_bias_seed(&gyro_bias_state, g_settings.motion_bias);
+        gyro_bias_have_seed = true, gyro_bias_t = 0;
+    }
+    if (track) {
+        const uint64_t now = SDL_GetTicksNS();
+        const float dt = gyro_bias_t && now > gyro_bias_t ? (float)((double)(now - gyro_bias_t) * 1e-9) : 0.0f;
+        gyro_bias_t = now;
+        gyro_bias_update(&gyro_bias_state, in, accel_g, dt);
+    }
+    gyro_bias_apply(&gyro_bias_state, in, out);
+}
 static _Atomic uint64_t gyro_flick_until;
 static _Atomic int32_t gyro_fx, gyro_fy;
 static void gyro_poll(void) {
@@ -296,9 +351,20 @@ static void gyro_poll(void) {
     if (!want) return;
     float g[3];
     if (!SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, g, 3)) return;
+    float a_g[3];
+    bool have_a = false;
+    if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL)) {  // (g: stillness also needs the pad to feel 1 g)
+        float a[3];
+        if (SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, a, 3)) {
+            for (int i = 0; i < 3; i++) a_g[i] = a[i] / SDL_STANDARD_GRAVITY;
+            have_a = true;
+        }
+    }
+    float debiased[3];
+    gyro_debias(g, true, have_a ? a_g : NULL, debiased);
     const double rad2deg = 57.29577951308232;
-    double pitch = (g[0] - g_settings.motion_bias[0]) * rad2deg;
-    double yaw = (g[1] - g_settings.motion_bias[1]) * rad2deg;
+    double pitch = debiased[0] * rad2deg;
+    double yaw = debiased[1] * rad2deg;
     int dir = motion_swing_dir(pitch, yaw, 150.0 * g_settings.motion_sens / 100.0);
     if (!dir) return;
     int32_t fx, fy;
@@ -313,6 +379,7 @@ static void gyro_poll(void) {
 static void dsu_flick_poll(void) {
     const uint64_t now = SDL_GetTicks();
     dsu_poll(now);
+    bridge_poll(now);  // (SKY-93: the localhost guest-memory bridge, off by default; same thread, never blocks)
     if (gyro.sensor || !g_settings.motion_controls) return;
     double pitch, yaw;
     if (!dsu_motion(&pitch, &yaw, now)) return;
@@ -345,14 +412,30 @@ bool input_capture_motion_bias(float out[3]) {
 // Live stick positions for the calibration preview: the raw axes and what the deadzone makes of them, read now (the
 // menu can hold the game's own poll). False: no controller connected.
 bool input_raw_sticks(int32_t raw[4], int32_t out[4]) {
-    if (!pad) {
+    // LARECOMP_TEST_STICKS=<lx>,<ly>,<rx>,<ry> (test): these raw values (game sign: up = +y) instead of a controller
+    static const char *test = (const char *)-1;
+    if (test == (const char *)-1) test = getenv("LARECOMP_TEST_STICKS");
+    SDL_Gamepad *g = pad;
+    if (!g && !test) {  // the start screen: no game input yet, but the launcher opened every controller
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n);
+        for (int i = 0; ids && i < n && !g; i++) g = SDL_GetGamepadFromID(ids[i]);
+        SDL_free(ids);
+    }
+    if (!g && !test) {
         for (int i = 0; i < 4; i++) raw[i] = out[i] = 0;
         return false;
     }
-    raw[0] = out[0] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-    raw[1] = out[1] = -(int32_t)SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-    raw[2] = out[2] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
-    raw[3] = out[3] = -(int32_t)SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+    if (test) {
+        long v[4] = {0};
+        sscanf(test, "%ld,%ld,%ld,%ld", &v[0], &v[1], &v[2], &v[3]);
+        for (int i = 0; i < 4; i++) raw[i] = out[i] = (int32_t)(v[i] < -32768 ? -32768 : v[i] > 32767 ? 32767 : v[i]);
+    } else {
+        raw[0] = out[0] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX);
+        raw[1] = out[1] = -(int32_t)SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+        raw[2] = out[2] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
+        raw[3] = out[3] = -(int32_t)SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
+    }
     stick_apply(&out[0], &out[1], (StickCfg){g_settings.lstick_deadzone, g_settings.stick_outer_range,
                                              g_settings.stick_center[0], g_settings.stick_center[1]});
     stick_apply(&out[2], &out[3], (StickCfg){g_settings.rstick_deadzone, g_settings.stick_outer_range,
@@ -504,6 +587,12 @@ void input_cursor_show(void) {
 // hint makes the system ask for Input Monitoring - reading HID input for a background app - so it was taken out as a
 // default there; the player opts in here.)
 SDL_JoystickID input_active_pad(void) { return pad ? SDL_GetGamepadID(pad) : 0; }
+// The pad the game reads is a Mayflash DolphinBar in Game Controller mode (named by dolphinbar_map.h): a Wii Remote with
+// no gyro for SDL, whose IR pointer is the right stick (Controls tab wording)
+bool input_pad_is_dolphinbar(void) {
+    const char *n = pad ? SDL_GetGamepadName(pad) : NULL;
+    return n && strstr(n, "DolphinBar");
+}
 bool input_pad_has_gyro(void) { return pad && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO); }  // (Controls tab: Motion controls)
 void input_apply_background(void) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, g_settings.bg_input ? "1" : "0");
@@ -514,6 +603,15 @@ void input_apply_background(void) {
 // player's own mappings, in SDL's format (lines for other platforms are skipped, so SDL_GameControllerDB's file works
 // as is). Called right after SDL_Init: a pad already connected becomes a gamepad then (SDL sends GAMEPAD_ADDED).
 void input_load_user_mappings(void) {
+    // The Mayflash DolphinBar in Game Controller mode, which SDL has no built-in entry for (dolphinbar_map.h, SKY-65):
+    // first, so a line of the player's own file for the same pad wins.
+    // (only this platform's line: a GUID carries the platform's bus / version bytes, and SDL's own loader skips the others)
+    const char *platform = SDL_GetPlatform();
+    for (size_t i = 0; i < sizeof k_dolphinbar_mappings / sizeof *k_dolphinbar_mappings; i++) {
+        const char *tag = strstr(k_dolphinbar_mappings[i], "platform:");
+        if (!tag || !platform || strncmp(tag + 9, platform, strlen(platform))) continue;
+        if (SDL_AddGamepadMapping(k_dolphinbar_mappings[i]) < 0) LOG("[input] DolphinBar mapping: %s\n", SDL_GetError());
+    }
     if (!SDL_GetPathInfo("gamecontrollerdb.txt", NULL)) return;
     int n = SDL_AddGamepadMappingsFromFile("gamecontrollerdb.txt");
     if (n < 0) LOG("[input] gamecontrollerdb.txt: %s\n", SDL_GetError());
@@ -604,9 +702,7 @@ static const SixAxisMap *sixaxis_axes(void) {
 
 static void sixaxis_sample(const SDL_GamepadSensorEvent *s) {
     float raw[3] = {s->data[0], s->data[1], s->data[2]};
-    if (s->sensor == SDL_SENSOR_GYRO) {
-        for (int i = 0; i < 3; i++) raw[i] -= g_settings.motion_bias[i];
-    }
+    if (s->sensor == SDL_SENSOR_GYRO) gyro_debias(raw, false, NULL, raw);  // (the gyro poll tracks the bias)
     float v[3];
     sixaxis_map(sixaxis_axes(), raw, v);
     bool menu = menu_input_captured() || !g_settings.gyro_aim;
@@ -965,6 +1061,14 @@ void input_frame(uint64_t frame) {
     extern void watch_arm(void);
     watch_arm();
     host_test_frame(frame);
+    {   // the stage audit's own walking (warp_test.c), in place of LARECOMP_INPUT once it runs
+        uint64_t wb = 0;
+        int32_t wx = 0, wy = 0;
+        if (warp_test_input(&wb, &wx, &wy)) {
+            script_buttons = wb, script_lx = wx, script_ly = wy, script_rx = script_ry = 0;
+            return;
+        }
+    }
     const char *spec = getenv("LARECOMP_INPUT");
     if (!spec) return;
     static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
@@ -1012,19 +1116,15 @@ uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_butto
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
-// Free camera session toggle: a short L press flips it without touching g_settings.free_cam; a longer hold leaves
-// L to the game. free_cam_l_down / free_cam_l_ms are the press edge and its timestamp.
-enum { FREE_CAM_TAP_MS = 300 };
-static bool free_cam_on = true;
-static bool free_cam_l_down;
-static uint64_t free_cam_l_ms;
-static ZrTap zr_tap;
-
-bool input_free_cam_active(void) { return free_cam_on; }  // on-screen indicator state
+// Free camera: its state is the Controls tab's setting, and nothing else. A short L / LB press used to flip the
+// session behind the setting's back, which switched the camera on in the middle of play just because LB was pressed.
+static ZrTap zr_tap;  // (ZR tap: a right-stick click, runtime/zr_tap.h)
+bool input_free_cam_active(void) { return g_settings.free_cam; }  // on-screen indicator state
 
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
 static void fill_state(Cpu *c) {
+    warp_test_poll(c);
     uint8_t *s = (uint8_t *)(uintptr_t)c->x[0];
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[1];
     memset(s, 0, 0x28);
@@ -1087,7 +1187,7 @@ static void fill_state(Cpu *c) {
             if (smx || smy) mouse_sword_motion(&mouse, smx, smy, now);
             // The motion turns the camera through the hook: added to the game's own polar angles before they become
             // the camera position.
-            if (!scripted_run() && !mo.no_look && free_cam_on) {
+            if (!scripted_run() && !mo.no_look && g_settings.free_cam) {
                 float msens = g_settings.mouse_sens;
                 //validate mouse sensitivity as a real and non-negative float
                 if (!isfinite(msens) || msens <= 0.0f) {
@@ -1152,8 +1252,11 @@ static void fill_state(Cpu *c) {
     }
     const bool cam_stick = unhooked > 6;
     const int32_t mcam_x = cam_stick ? mo.cam_rx : 0, mcam_y = cam_stick ? mo.cam_ry : 0;
-    int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx) + script_rx + msword_x), ry = clamp_axis((menu ? 0 : key_ry + pad_ry) + script_ry + msword_y);
-    if (!menu && g_settings.motion_controls && SDL_GetTicks() < atomic_load(&gyro_flick_until)) {
+    // The player's right stick after its deadzone, kept apart from the sword flicks that join it below (issues #76, #91).
+    const int32_t stick_rx = menu ? 0 : key_rx + pad_rx + script_rx, stick_ry = menu ? 0 : key_ry + pad_ry + script_ry;
+    int32_t rx = clamp_axis(stick_rx + msword_x), ry = clamp_axis(stick_ry + msword_y);
+    const bool gyro_flicking = !menu && g_settings.motion_controls && SDL_GetTicks() < atomic_load(&gyro_flick_until);
+    if (gyro_flicking) {
         rx = clamp_axis(rx + atomic_load(&gyro_fx));
         ry = clamp_axis(ry + atomic_load(&gyro_fy));
     }
@@ -1186,42 +1289,31 @@ static void fill_state(Cpu *c) {
     static uint64_t last_b;
     if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
     last_b = b;
-    // Free camera: right-stick motion implies L, so the camera turns without holding L. A short L press toggles
-    // the session (setting unchanged); holding L while it is on withholds L and suspends the camera so the stick
-    // swings the sword. ZR/ZL/R held keep it off; free_cam_sens scales the camera stick only.
-    const bool l_now = (b >> BTN_L) & 1;
+    // Free camera: right-stick motion implies L, so the camera turns without holding L. On only when the Controls tab's
+    // "Free camera look" is on: no button toggles it (LB used to, mid-game). Holding L withholds L and suspends the
+    // camera so the stick swings the sword. ZR/ZL/R held keep it off; free_cam_sens scales the camera stick only.
     if (g_settings.free_cam) {
-        if (l_now && !free_cam_l_down) {  // press: remember when it started
-            free_cam_l_down = true;
-            free_cam_l_ms = SDL_GetTicks();
-        } else if (!l_now && free_cam_l_down) {  // release: a short tap toggles, a hold does not
-            free_cam_l_down = false;
-            if (SDL_GetTicks() - free_cam_l_ms <= FREE_CAM_TAP_MS) {
-                free_cam_on = !free_cam_on;
-                LOG("[freecam] free camera %s (short L press)\n", free_cam_on ? "on" : "off");
-            }
-        }
-        const bool hold_off = l_now && free_cam_on;  // held L suspends the camera and stays withheld
+        const bool l_now = (b >> BTN_L) & 1;
+        const bool hold_off = l_now;  // held L suspends the camera and stays withheld
         const bool r_held = (b >> BTN_R) & 1;
         const bool zl_held = (b >> BTN_ZL) & 1;
         const bool zr_held = (b >> BTN_ZR) & 1;
         if (hold_off) b &= ~(1ull << BTN_L);  // held L: withhold it so the stick swings the sword
-        // Camera off or those buttons held: only skip synthesis, vanilla L + right stick still works.
-        const bool synth_off = !free_cam_on || hold_off || r_held || zl_held || zr_held || mo.no_cam;
+        // Setting off or those buttons held: only skip synthesis, vanilla L + right stick still works.
+        const bool synth_off = hold_off || r_held || zl_held || zr_held || mo.no_cam;
         // The mouse holds L, and the native look turns the camera; only with the hook idle does it also send the stick.
         const bool mouse_cam = !synth_off && mo.look;
         if (mouse_cam && cam_stick) rx = clamp_axis(rx + mcam_x), ry = clamp_axis(ry + mcam_y);
-        if (!synth_off && (mouse_cam || abs(rx) > 8000 || abs(ry) > 8000)) {
+        // The stick decision (runtime/freecam.h, issues #76 #91): any deflection past the deadzone pans the camera
+        // (used to be |rx| > 8000, so slow deflections reached the game unsynthesized and swung the sword), and a
+        // motion swing's flick frame never does (it is a sword action, not a camera pan).
+        if (freecam_camera(synth_off, gyro_flicking, mouse_cam, stick_rx, stick_ry)) {
             b |= 1ull << BTN_L;
             const float sens = g_settings.free_cam_sens;
             rx = clamp_axis((int32_t)(rx * sens));
             ry = clamp_axis((int32_t)(ry * sens));
             if (mouse_cam && cam_stick) ms_camera_floor(&rx, &ry, mcam_x, mcam_y);  // a slow mouse still reads as a deflection
         }
-    } else {
-        free_cam_on = true;  // re-enabling the setting starts with the camera active
-        if (l_now && !free_cam_l_down) free_cam_l_ms = SDL_GetTicks();
-        free_cam_l_down = l_now;
     }
     *(uint64_t *)(s + 8) = b;  // (stored once above; re-stored here with the blocks' own changes)
     *(int32_t *)(s + 16) = lx;

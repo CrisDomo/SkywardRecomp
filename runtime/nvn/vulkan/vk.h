@@ -51,6 +51,7 @@ typedef struct {
     bool gpl_probe;
     bool map_placed, unmap_reserve;  // VK_EXT_map_memory_placed: driver memory mapped at a given address (exec.c guest_heap_dmabuf)
     bool ssbo_chunks;  // stores and atomics from fragment and vertex shaders (exec.c: the heap in chunks counts misses)
+    bool depth_clamp;  // VkPhysicalDeviceFeatures.depthClamp (exec.c poly_bits)
     bool lazy_heap, bda;  // the heap imported chunk by chunk (device.c lazy_heap_predicted), buffer device addresses enabled for it
     bool heap_probe;      // one import tried at the start, lazy chunks if it runs out of memory (exec.c whole_import_probe_oom)
     // on by default on integrated GPUs only (device.c; LARECOMP_VK_LEAN_USAGE / LARECOMP_VK_SMAA_STENCIL /
@@ -130,6 +131,7 @@ typedef struct TexBackend {
     void *pack_png;          // user-supplied PNG replacement (decoded RGBA8)
     uint64_t pack_data_hash; // guest data hash this replacement was chosen for
     bool pack_checked;
+    uint32_t pack_gen;       // textures.c pack_generation() the replacement was chosen under (a change: chosen again)
     uint32_t pack_w, pack_h, pack_levels;  // the pack image's upload size (0 = guest size, no replacement)
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     // (g_vk.lean_usage) the only formats views of this image may have: nview_fmt 0 = any compatible one

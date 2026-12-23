@@ -23,6 +23,8 @@ fetch https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.
       7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68 SDL3-3.4.16.tar.gz
 fetch https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
       8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e ffmpeg-9.0.2.tar.xz
+fetch https://github.com/videolan/dav1d/archive/refs/tags/1.5.4.tar.gz \
+      a1d5b63d2d38ec9bd03acf643caa51fa22edd1e89c5a109c4807717216bbec07 dav1d-1.5.4.tar.gz
 fetch https://github.com/google/shaderc/archive/refs/tags/v2026.3.tar.gz \
       ee493ccf1b3038b4ef2fe024664c5eb2dc4bcc1f6b05b33e3909de0e19c81024 shaderc-2026.3.tar.gz
 fetch https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz \
@@ -37,6 +39,7 @@ fetch https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/
 
 # cross build: clang targets aarch64 against the sysroot (the arm64 image's -dev packages)
 CMAKE_CROSS=()
+MESON_CROSS=()
 FF_CROSS=()
 if [ "$ARCH" != "$(uname -m)" ]; then
     : "${SYSROOT:?cross build: SYSROOT (the arm64 root filesystem)}"
@@ -57,6 +60,28 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 EOF
     CMAKE_CROSS=(-DCMAKE_TOOLCHAIN_FILE="$TC")
+    MC=$W/meson-cross.txt
+    cat > "$MC" <<EOF
+[binaries]
+c = 'clang'
+cpp = 'clang++'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkgconfig = 'pkg-config'
+
+[built-in options]
+c_args = ['--target=$ARCH-linux-gnu', '--sysroot=$SYSROOT']
+c_link_args = ['--target=$ARCH-linux-gnu', '--sysroot=$SYSROOT', '-fuse-ld=lld']
+cpp_args = ['--target=$ARCH-linux-gnu', '--sysroot=$SYSROOT']
+cpp_link_args = ['--target=$ARCH-linux-gnu', '--sysroot=$SYSROOT', '-fuse-ld=lld']
+
+[host_machine]
+system = 'linux'
+cpu_family = '$ARCH'
+cpu = '$ARCH'
+endian = 'little'
+EOF
+    MESON_CROSS=(--cross-file "$MC")
     export PKG_CONFIG_SYSROOT_DIR=$SYSROOT
     export PKG_CONFIG_LIBDIR=$SYSROOT/usr/lib/$ARCH-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig
     FF_CROSS=(--enable-cross-compile --sysroot="$SYSROOT" --cc="clang --target=$ARCH-linux-gnu --sysroot=$SYSROOT"
@@ -110,14 +135,26 @@ if [ ! -f "$P/lib/libSDL3.so" ]; then
     cmake --build "$W/sdl/build" -j"$JOBS" && cmake --install "$W/sdl/build"
 fi
 
+# dav1d (BSD-2-Clause): the CPU AV1 decoder FFmpeg's libdav1d decoder uses. Built shared so the AppImage's
+# recursive library copy ships it; FFmpeg only links the libdav1d decoder, the existing codecs stay as they are.
+if [ ! -f "$P/lib/libdav1d.so" ]; then
+    unpack dav1d-1.5.4.tar.gz dav1d
+    (cd "$W/dav1d" && meson setup build --prefix="$P" --libdir=lib --buildtype=release --default-library=shared \
+        "${MESON_CROSS[@]}" -Denable_tools=false -Denable_tests=false -Denable_examples=false -Db_ndebug=true \
+        && ninja -C build install)
+    cp "$W/dav1d/COPYING" "$P/dav1d-COPYING"
+fi
+
 if [ ! -f "$P/lib/libavcodec.so" ]; then
     unpack ffmpeg-9.0.2.tar.xz ffmpeg
-    (cd "$W/ffmpeg" && ./configure --prefix="$P" "${FF_CROSS[@]}" --arch="$ARCH" --target-os=linux \
+    (cd "$W/ffmpeg" && PKG_CONFIG_LIBDIR="$P/lib/pkgconfig" PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= \
+        ./configure --prefix="$P" "${FF_CROSS[@]}" --arch="$ARCH" --target-os=linux \
         --enable-shared --disable-static --enable-pic \
         --disable-autodetect --disable-programs --disable-doc --disable-network --disable-avdevice --disable-avfilter \
         --disable-swresample --disable-everything \
         --enable-protocol=file --enable-demuxer=matroska,mov,image2,image_jpeg_pipe,image_png_pipe \
-        --enable-decoder=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png --enable-parser=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png \
+        --enable-libdav1d --enable-decoder=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png,libdav1d \
+        --enable-parser=vp9,vp8,vorbis,opus,h264,aac,mjpeg,png,av1 \
         && make -j"$JOBS" && make install)
 fi
 grep -q 'GPL version 3\|--enable-gpl' "$P/lib/pkgconfig/libavcodec.pc" && { echo "deps: FFmpeg is not LGPL"; exit 1; }

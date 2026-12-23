@@ -19,6 +19,7 @@
 #include "slowframe.h"
 #include "temporal.h"
 #include "gpu_caps.h"
+#include "mtl_state.h"
 
 extern bool metalfx_temporal_available(void);
 extern uint64_t renderer_exec_frame(void);
@@ -63,7 +64,8 @@ bool g_debug_frame;
 void renderer_save_texture(id<MTLTexture> tex, const char *path);
 void renderer_save_texture_alpha(id<MTLTexture> tex, const char *path);
 void renderer_save_game_texture(NvnTexture *t, id<MTLTexture> tex, const char *path, const char *alpha_path);  // (metal.m)
-static char stats_text[320];
+static char stats_text[1024];
+static uint64_t stat_enc_sent, stat_enc_kept, stat_rings_new;  // encoder calls made / not needed (enc_st), upload rings allocated
 
 // ------------------------------------------------------------------ state
 typedef struct {
@@ -96,6 +98,7 @@ static struct {
     uint8_t blend[8][8];
     uint32_t channel_mask;
     uint8_t color_state[4], ds[8], ms[0x18], poly[4];
+    bool depth_clamp;
     float poly_offset[3];  // factor, units, clamp (nvnCommandBufferSetPolygonOffsetClamp)
     uint32_t attrib[16];
     int nattrib;
@@ -137,10 +140,11 @@ const char *renderer_stats(void) {
     struct task_vm_info vmi;
     mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
     uint64_t foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &vn) == KERN_SUCCESS ? vmi.phys_footprint : 0;
-    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu | tex %d (%.0f MB) views %d snaps %lu vcopy %llu/%.0fKB mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu | deferred: clears as load %llu, clear passes %llu | counters gpu %llu | pace %s, %llu frames over", stat_draws, stat_skipped,
+    snprintf(stats_text, sizeof stats_text, "%llu draws, %llu skipped, %llu passes, %llu dispatches, %llu flushes, gpu %.0fms, wait %.0fms, compile %d/%.0fms, fbcopy %llu | tex %d (%.0f MB) views %d snaps %lu vcopy %llu/%.0fKB mem %.0f MB | waits fence %.0fms/%llu flush %.0fms/%llu all %.0fms/%llu | deferred: clears as load %llu, clear passes %llu | counters gpu %llu | pace %s, %llu frames over | encoder sent %llu, kept %llu, new rings %llu", stat_draws, stat_skipped,
              stat_passes, stat_dispatches, stat_flushes, stat_gpu_s * 1000.0, (double)stat_wait_ns / 1e6 * 125.0 / 3.0, stat_compiles, stat_compile_ms, stat_feedback_copies,
              g_tex_live, g_tex_live_bytes / 1048576.0, g_views_live, (unsigned long)(g_snap_copies ? g_snap_copies.count : 0), (unsigned long long)stat_vcopy, stat_vcopy_bytes / 1024.0, foot / 1048576.0, stat_wait_by[0] / 24e3, (unsigned long long)stat_wait_n[0], stat_wait_by[1] / 24e3, (unsigned long long)stat_wait_n[1], stat_wait_by[2] / 24e3, (unsigned long long)stat_wait_n[2], (unsigned long long)stat_clears_as_load, (unsigned long long)stat_clear_passes,
-             (unsigned long long)stat_counters_gpu, pace_is_slow() ? "30" : "60", (unsigned long long)pace_frames_over());
+             (unsigned long long)stat_counters_gpu, pace_is_slow() ? "30" : "60", (unsigned long long)pace_frames_over(), (unsigned long long)stat_enc_sent, (unsigned long long)stat_enc_kept, (unsigned long long)stat_rings_new);
+    stat_enc_sent = stat_enc_kept = stat_rings_new = 0;
     stat_counters_gpu = 0;
     stat_compiles = 0;
     stat_feedback_copies = 0;
@@ -571,6 +575,16 @@ uint64_t renderer_fence_seq(void) {
     return q;
 }
 
+// A real wait for submission `seq` (committed or not yet: then everything committed so far)
+static void wait_seq_now(uint64_t seq) {
+    pthread_mutex_lock(&cb_lock);
+    id<MTLCommandBuffer> c = nil;
+    if (seq > submit_seq) c = last_cb;  // not committed yet (other thread): wait for everything committed so far
+    else if (submit_seq - seq < CB_HIST) c = cb_hist[seq % CB_HIST];
+    pthread_mutex_unlock(&cb_lock);
+    wait_cb(c);
+}
+
 // Wait until submission `seq` has completed (0 = nothing to wait for).
 void renderer_wait_seq(uint64_t seq) {
     if (!seq) return;
@@ -617,12 +631,12 @@ void renderer_wait_seq(uint64_t seq) {
             pthread_mutex_unlock(&cb_lock);
         }
     }
-    pthread_mutex_lock(&cb_lock);
-    id<MTLCommandBuffer> c = nil;
-    if (seq > submit_seq) c = last_cb;  // not committed yet (other thread): wait for everything committed so far
-    else if (submit_seq - seq < CB_HIST) c = present_cb_hist[seq % CB_HIST] ?: cb_hist[seq % CB_HIST];
-    pthread_mutex_unlock(&cb_lock);
-    wait_cb(c);
+    wait_seq_now(seq);
+}
+
+// (rqueue.h) the same wait, never deferred
+void renderer_wait_gpu(uint64_t seq) {
+    if (seq) wait_seq_now(seq);
 }
 
 // ------------------------------------------------------------------ textures with views
@@ -780,7 +794,44 @@ static id<MTLTexture> view_texture(NvnTexture *t, const NvnTextureView *v, bool 
 }
 
 // ------------------------------------------------------------------ render passes
-static __unsafe_unretained id last_bias_enc;  // encoder the depth bias was last set on
+// What `enc` has set: draws send only the changes (mtl_state.h). Counted with the game's own commands, the field at 614
+// draws a frame: 10,440 encoder calls -> 3,630, 2,260 of them only a new offset. LARECOMP_MTL_STATE_CACHE=0: every draw sends everything, as before.
+static MtlState enc_st;
+static bool enc_count(bool send) { if (send) stat_enc_sent++; else stat_enc_kept++; return send; }
+#define OBJ(x) ((__bridge const void *)(x))
+
+static void enc_pipeline(id<MTLRenderPipelineState> p) {
+    if (enc_count(mtl_state_object(&enc_st, &enc_st.pipeline, OBJ(p)))) [enc setRenderPipelineState:p];
+}
+static void enc_depth_stencil(id<MTLDepthStencilState> d) {
+    if (enc_count(mtl_state_object(&enc_st, &enc_st.depth_stencil, OBJ(d)))) [enc setDepthStencilState:d];
+}
+static void enc_texture(int stage, int i, id<MTLTexture> t) {
+    if (!enc_count(mtl_state_object(&enc_st, &enc_st.texture[stage][i], OBJ(t)))) return;
+    if (stage == 0) [enc setVertexTexture:t atIndex:(NSUInteger)i];
+    else [enc setFragmentTexture:t atIndex:(NSUInteger)i];
+}
+static void enc_sampler(int stage, int i, id<MTLSamplerState> p) {
+    if (!enc_count(mtl_state_object(&enc_st, &enc_st.sampler[stage][i], OBJ(p)))) return;
+    if (stage == 0) [enc setVertexSamplerState:p atIndex:(NSUInteger)i];
+    else [enc setFragmentSamplerState:p atIndex:(NSUInteger)i];
+}
+static void enc_buffer(int stage, int i, id<MTLBuffer> b, uint64_t off) {
+    const MtlBufferSet how = mtl_state_buffer(&enc_st, stage, i, OBJ(b), off);
+    if (!enc_count(how != MTL_SAME)) return;
+    if (how == MTL_OFFSET) {
+        if (stage == 0) [enc setVertexBufferOffset:off atIndex:(NSUInteger)i];
+        else [enc setFragmentBufferOffset:off atIndex:(NSUInteger)i];
+    } else if (stage == 0) [enc setVertexBuffer:b offset:off atIndex:(NSUInteger)i];
+    else [enc setFragmentBuffer:b offset:off atIndex:(NSUInteger)i];
+}
+static void enc_vertex_const(int i, const float v[4]) {  // (v: a static array, known by its address)
+    if (enc_count(mtl_state_buffer(&enc_st, 0, i, v, 0) != MTL_SAME)) [enc setVertexBytes:v length:16 atIndex:(NSUInteger)i];
+}
+static void enc_fragment_bytes(int i, const void *data, uint32_t len) {
+    if (enc_count(mtl_state_bytes(&enc_st, i, data, len))) [enc setFragmentBytes:data length:len atIndex:(NSUInteger)i];
+}
+#define enc_field(bit, name, want) enc_count(mtl_state_field(&enc_st, bit, &enc_st.fixed.name, &(want), sizeof enc_st.fixed.name))
 
 static void begin_pass(void) {
     if (enc && !st.rt_dirty) return;
@@ -879,6 +930,10 @@ static void begin_pass(void) {
     if (chunk < 0) { const char *e = ENV("LARECOMP_CHUNK_PASSES"); chunk = e ? atoi(e) : 8; }
     if (chunk > 0 && cmdbuf && ++g_passes_in_cb >= chunk) renderer_submit();
     enc = [cb() renderCommandEncoderWithDescriptor:rp];
+    static int cache_on = -1;
+    if (cache_on < 0) { const char *e = ENV("LARECOMP_MTL_STATE_CACHE"); cache_on = !e || atoi(e) != 0; }
+    enc_st.off = !cache_on;
+    mtl_state_reset(&enc_st);  // (a new encoder has nothing set)
     opening_pass = false;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
@@ -917,7 +972,9 @@ static void apply_scissor(void) {
     if (pass_rt_h && y + sh > pass_rt_h) sh = pass_rt_h - y;
     if (sw < 0) sw = 0;
     if (sh < 0) sh = 0;
-    [enc setScissorRect:(MTLScissorRect){(NSUInteger)x, (NSUInteger)y, (NSUInteger)sw, (NSUInteger)sh}];
+    const uint64_t rect[4] = {(uint64_t)x, (uint64_t)y, (uint64_t)sw, (uint64_t)sh};
+    if (enc_field(MTL_K_SCISSOR, scissor, rect))
+        [enc setScissorRect:(MTLScissorRect){(NSUInteger)x, (NSUInteger)y, (NSUInteger)sw, (NSUInteger)sh}];
 }
 
 // ------------------------------------------------------------------ clears (full-screen triangle)
@@ -1065,6 +1122,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     [enc setVertexBytes:d4 length:16 atIndex:0];
     if (index >= 0) [enc setFragmentBytes:color length:16 atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    mtl_state_reset(&enc_st);  // (set here without it: the next draw sends everything)
 }
 
 // ------------------------------------------------------------------ shaders (debug dump)
@@ -1108,17 +1166,59 @@ static id<MTLBuffer> ring;
 static uint64_t ring_off;
 #define RING_SIZE (64u << 20)
 
-static uint64_t ring_alloc(const void *data, uint64_t size) {
-    if (!ring) ring = [dev newBufferWithLength:RING_SIZE options:MTLResourceStorageModeShared];
-    uint64_t aligned = (ring_off + 255) & ~255ull;
-    if (aligned + size > RING_SIZE) {
-        // Start a fresh ring; command buffers in flight keep the old one alive until they complete.
-        ring = [dev newBufferWithLength:(size > RING_SIZE ? size : RING_SIZE) options:MTLResourceStorageModeShared];
-        aligned = 0;
+// Full rings are used again once the GPU has finished the submissions that read them (Apple's Best Practices Guide,
+// "Triple Buffering"). The field fills one in under a second at 60 fps; a new 64 MB buffer each time had to be made and zeroed by
+// the system in the middle of a frame.
+#define RING_OLD 4
+static id<MTLBuffer> ring_old[RING_OLD];
+static uint64_t ring_first, ring_old_first[RING_OLD], ring_old_last[RING_OLD];  // submissions that may read it
+
+static bool submissions_done(uint64_t first, uint64_t last) {
+    pthread_mutex_lock(&cb_lock);
+    bool done = last <= submit_seq;
+    if (submit_seq - first >= CB_HIST) first = submit_seq >= CB_HIST ? submit_seq - CB_HIST + 1 : 1;  // (older: long done)
+    for (uint64_t q = first ? first : 1; done && q <= last; q++) {
+        id<MTLCommandBuffer> c = cb_hist[q % CB_HIST];
+        done = !c || c.status >= MTLCommandBufferStatusCompleted;
     }
-    memcpy((uint8_t *)ring.contents + aligned, data, size);
+    pthread_mutex_unlock(&cb_lock);
+    return done;
+}
+
+static void ring_next(uint64_t size) {
+    int put = -1, take = -1;
+    for (int i = 0; i < RING_OLD; i++) {
+        if (!ring_old[i]) put = i;
+        else if (take < 0 && submissions_done(ring_old_first[i], ring_old_last[i])) take = i;
+    }
+    id<MTLBuffer> next = nil;
+    if (take >= 0 && size <= RING_SIZE) next = ring_old[take], ring_old[take] = nil, put = take;
+    // (its last reader is the submission being recorded; one more for data placed just before a submit)
+    if (ring && ring.length == RING_SIZE && put >= 0)
+        ring_old[put] = ring, ring_old_first[put] = ring_first, ring_old_last[put] = submit_seq + 2;
+    if (!next) {
+        next = [dev newBufferWithLength:(size > RING_SIZE ? size : RING_SIZE) options:MTLResourceStorageModeShared];
+        stat_rings_new++;
+    }
+    ring = next;  // (command buffers in flight keep one that found no place alive until they complete)
+    ring_first = submit_seq;
+    ring_off = 0;
+}
+
+// Room for `size` bytes that this submission's commands read: *at is where to write them. Returns the offset in `ring`.
+static uint64_t ring_place(uint64_t size, void **at) {
+    uint64_t aligned = (ring_off + 255) & ~255ull;
+    if (!ring || aligned + size > RING_SIZE) ring_next(size), aligned = 0;
     ring_off = aligned + size;
+    *at = (uint8_t *)ring.contents + aligned;
     return aligned;
+}
+
+static uint64_t ring_alloc(const void *data, uint64_t size) {
+    void *at;
+    uint64_t off = ring_place(size, &at);
+    memcpy(at, data, size);
+    return off;
 }
 
 static void ring_reset(void) { ring_off = 0; }
@@ -1201,19 +1301,17 @@ static bool dyn_copy(uint64_t addr, uint64_t size) {
     stat_vcopy++; stat_vcopy_bytes += size;
     return true;
 }
-static void bind_guest(id<MTLRenderCommandEncoder> e, bool vertex_stage, uint64_t addr, uint64_t size, int index) {
+static void bind_guest(int stage, uint64_t addr, uint64_t size, int index) {
     if (addr >= HEAP_BASE && addr + size <= HEAP_BASE + HEAP_MAX && (addr & 3) == 0) {
         bind_note(0, addr, size);  // (LARECOMP_LOG_BINDS: the race detector still reports the rewrites; copied, they are harmless)
         snap_note_vertex_bind(addr, size);
         if (!dyn_copy(addr, size)) {
-            if (vertex_stage) [e setVertexBuffer:g_guest_buffer offset:addr - HEAP_BASE atIndex:index];
-            else [e setFragmentBuffer:g_guest_buffer offset:addr - HEAP_BASE atIndex:index];
+            enc_buffer(stage, index, g_guest_buffer, addr - HEAP_BASE);
             return;
         }
     }
     uint64_t off = ring_alloc((void *)(uintptr_t)addr, size);
-    if (vertex_stage) [e setVertexBuffer:ring offset:off atIndex:index];
-    else [e setFragmentBuffer:ring offset:off atIndex:index];
+    enc_buffer(stage, index, ring, off);
 }
 
 static int attr_kind(uint32_t fmt) {
@@ -2123,15 +2221,15 @@ static void bind_textures(int stage, ShaderInfo *si) {
             if (gt) renderer_save_game_texture(gt, tex, path, apath);
             else { renderer_save_texture(tex, path); renderer_save_texture_alpha(tex, apath); }
         }
-        if (stage == 0) { [enc setVertexTexture:tex atIndex:i]; [enc setVertexSamplerState:smp atIndex:i]; }
-        else if (mapped) { [enc setFragmentTexture:tex atIndex:i]; msmp[i] = smp; mdesc[i] = sd; }
-        else { [enc setFragmentTexture:tex atIndex:i]; [enc setFragmentSamplerState:smp atIndex:i]; }
+        enc_texture(stage, i, tex);
+        if (stage == 1 && mapped) { msmp[i] = smp; mdesc[i] = sd; }
+        else enc_sampler(stage, i, smp);
     }
     if (mapped && stage == 1) {
         __strong id<MTLSamplerState> slot[MSL_MAX_SAMPLERS];
         uint32_t map[64];
         int ns = sampler_slots(si->ntex, msmp, mdesc, slot, map);
-        for (int k = 0; k < MSL_MAX_SAMPLERS; k++) [enc setFragmentSamplerState:k < ns ? slot[k] : default_sampler() atIndex:k];
+        for (int k = 0; k < MSL_MAX_SAMPLERS; k++) enc_sampler(1, k, k < ns ? slot[k] : default_sampler());
         [enc setFragmentBytes:map length:(NSUInteger)si->ntex * 4 atIndex:SMAP_BUFFER_INDEX];
     }
 }
@@ -2535,8 +2633,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
             }
             uint64_t size = si->cbuf_size[0] > sizeof drv ? sizeof drv : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
             uint64_t off = ring_alloc(drv, size);
-            if (stage == 0) [enc setVertexBuffer:ring offset:off atIndex:0];
-            else [enc setFragmentBuffer:ring offset:off atIndex:0];
+            enc_buffer(stage, 0, ring, off);
             continue;
         }
         if (k == 1) {  // compiler constants stored after the shader code
@@ -2544,8 +2641,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
             uint64_t size = ss->const_size ? ss->const_size : 16;
             if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
             uint64_t off = ring_alloc((void *)(uintptr_t)(ss->code_addr + ss->const_offset), size);
-            if (stage == 0) [enc setVertexBuffer:ring offset:off atIndex:1];
-            else [enc setFragmentBuffer:ring offset:off atIndex:1];
+            enc_buffer(stage, 1, ring, off);
             continue;
         }
         int idx = k - cbuf_base;
@@ -2554,8 +2650,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
         if (!r.addr) {
             static const uint8_t zeros[0x10000];
             uint64_t off = ring_alloc(zeros, size ? size : 256);
-            if (stage == 0) [enc setVertexBuffer:ring offset:off atIndex:k];
-            else [enc setFragmentBuffer:ring offset:off atIndex:k];
+            enc_buffer(stage, k, ring, off);
             continue;
         }
         if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;  // indexed: whole buffer
@@ -2584,8 +2679,7 @@ static void bind_cbufs(int stage, ShaderInfo *si) {
         } else {
             off = ring_alloc((void *)(uintptr_t)r.addr, size);  // snapshot, as later CPU writes must not leak in
         }
-        if (stage == 0) [enc setVertexBuffer:ring offset:off atIndex:k];
-        else [enc setFragmentBuffer:ring offset:off atIndex:k];
+        enc_buffer(stage, k, ring, off);
     }
 }
 
@@ -2897,11 +2991,14 @@ static MTLPrimitiveType prim_type(uint32_t mode, bool *ok) {
     }
 }
 
-// Expand quads/fans/polygons into a triangle index list (32-bit) referencing the original vertices.
-static id<MTLBuffer> expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first,
+// Expand quads/fans/polygons into a triangle index list (32-bit) referencing the original vertices. In the ring, at the
+// offset returned: 165-330 draws of a frame need one, and each made a Metal buffer of its own.
+static uint64_t expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first,
                                     uint32_t *out_count) {
     uint32_t tris = mode == 7 ? count / 4 * 2 : count >= 3 ? count - 2 : 0;
-    uint32_t *out = malloc(tris * 3 * 4 + 4);
+    void *at;
+    const uint64_t off = ring_place((uint64_t)tris * 3 * 4 + 4, &at);
+    uint32_t *out = at;
     uint32_t n = 0;
 #define IDX(i) (indices ? (itype == 0 ? ((const uint8_t *)indices)[i] : itype == 1 ? ((const uint16_t *)indices)[i] : ((const uint32_t *)indices)[i]) : first + (i))
     if (mode == 7) {  // quads
@@ -2914,9 +3011,7 @@ static id<MTLBuffer> expand_indices(uint32_t mode, uint32_t count, const void *i
     }
 #undef IDX
     *out_count = n;
-    id<MTLBuffer> b = [dev newBufferWithBytes:out length:n * 4 + 4 options:MTLResourceStorageModeShared];
-    free(out);
-    return b;
+    return off;
 }
 
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
@@ -3338,7 +3433,7 @@ static void draw(CmdRec *r, bool indexed) {
     pipe_tab[pslot].key = phash;
     pipe_tab[pslot].pipe = (__bridge void *)pipe;  // retained by the cache dictionary
     }
-    [enc setRenderPipelineState:pipe];
+    enc_pipeline(pipe);
 
     // Decal colour passes (issue #52): the game draws floor decals twice with the same negative polygon offset - a
     // depth pre-pass, then the colour pass with depth test EQUAL and no depth writes. An M4 (macOS 26.4) lands the two
@@ -3394,20 +3489,23 @@ static void draw(CmdRec *r, bool indexed) {
         dss = [dev newDepthStencilStateWithDescriptor:dd];
         cache[dk] = dss;
     }
-    [enc setDepthStencilState:dss];
+    enc_depth_stencil(dss);
     last_dsk = dsk;
     last_dss = dss;
-    [enc setStencilFrontReferenceValue:st.stencil_ref[0] backReferenceValue:st.stencil_ref[1]];
-    [enc setBlendColorRed:st.blend_color[0] green:st.blend_color[1] blue:st.blend_color[2] alpha:st.blend_color[3]];
+    if (enc_field(MTL_K_STENCIL, stencil, st.stencil_ref)) [enc setStencilFrontReferenceValue:st.stencil_ref[0] backReferenceValue:st.stencil_ref[1]];
+    if (enc_field(MTL_K_BLEND, blend, st.blend_color)) [enc setBlendColorRed:st.blend_color[0] green:st.blend_color[1] blue:st.blend_color[2] alpha:st.blend_color[3]];
 
     // rasterizer
     uint8_t cull = st.poly[0];
-    [enc setCullMode:cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone];
-    bool ccw = st.poly[1] == 1;
-    [enc setFrontFacingWinding:(ccw != vkey.flip_y) ? MTLWindingCounterClockwise : MTLWindingClockwise];
-    [enc setTriangleFillMode:st.poly[2] == 1 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+    bool ccw = (st.poly[1] == 1) != vkey.flip_y, lines = st.poly[2] == 1;
+    const uint32_t raster = cull | (uint32_t)ccw << 8 | (uint32_t)lines << 16 | (uint32_t)st.depth_clamp << 24;
+    if (enc_field(MTL_K_RASTER, raster, raster)) {
+        [enc setCullMode:cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone];
+        [enc setFrontFacingWinding:ccw ? MTLWindingCounterClockwise : MTLWindingClockwise];
+        [enc setDepthClipMode:st.depth_clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
+        [enc setTriangleFillMode:lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+    }
     {   // polygon offset (decals on floors: without it they z-fight). Enables: bit 2 = fill (NVN PolygonOffsetEnable)
-        static float last[3] = {0, 0, 0};
         float f[3] = {0, 0, 0};
         if ((st.poly[3] & 4) && !nobias) memcpy(f, st.poly_offset, sizeof f);
         if (decal_le) {  // (EPS in float units, 2^-24 at depth 0.5..1; a D16 buffer's unit is 2^-16)
@@ -3417,11 +3515,7 @@ static void draw(CmdRec *r, bool indexed) {
         }
         static int nlog;
         if ((st.poly[3] & 4) && nlog < 3 && getenv("LARECOMP_LOG_BIAS")) { nlog++; LOG("[bias] factor %g units %g clamp %g\n", st.poly_offset[0], st.poly_offset[1], st.poly_offset[2]); }
-        if (memcmp(f, last, sizeof f) || enc != last_bias_enc) {
-            [enc setDepthBias:f[1] slopeScale:f[0] clamp:f[2]];
-            memcpy(last, f, sizeof f);
-            last_bias_enc = enc;
-        }
+        if (enc_field(MTL_K_BIAS, bias, f)) [enc setDepthBias:f[1] slopeScale:f[0] clamp:f[2]];
     }
     float *vp = st.viewport[0];
     float zn = st.depth_range[0][0], zf = st.depth_range[0][1];
@@ -3487,15 +3581,15 @@ static void draw(CmdRec *r, bool indexed) {
             }
         }
     }
-    if (pr->vi->uses_gmem) [enc setVertexBuffer:g_guest_buffer offset:0 atIndex:GMEM_BUFFER_INDEX];
+    if (pr->vi->uses_gmem) enc_buffer(0, GMEM_BUFFER_INDEX, g_guest_buffer, 0);
     static id<MTLBuffer> dbgvs;
     bool dbg_this = maxwell_dbg_vs && (const uint8_t *)(uintptr_t)st.program->stages[0].code_addr == maxwell_dbg_vs;
     if (dbg_this) {
         if (!dbgvs) dbgvs = [dev newBufferWithLength:2 * 64 * 8 * 16 options:MTLResourceStorageModeShared];
         memset(dbgvs.contents, 0xff, 2 * 64 * 8 * 16);
-        [enc setVertexBuffer:dbgvs offset:0 atIndex:DBG_VS_BUFFER_INDEX];
+        enc_buffer(0, DBG_VS_BUFFER_INDEX, dbgvs, 0);
     }
-    if (pr->fi->uses_gmem) [enc setFragmentBuffer:g_guest_buffer offset:0 atIndex:GMEM_BUFFER_INDEX];
+    if (pr->fi->uses_gmem) enc_buffer(1, GMEM_BUFFER_INDEX, g_guest_buffer, 0);
     bind_textures(0, pr->vi);
     bind_textures(1, pr->fi);
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
@@ -3563,6 +3657,21 @@ static void draw(CmdRec *r, bool indexed) {
             vp_sx = vp_sy = u;
             vp_ox = (pw - st.rt.color[0]->width * u) * 0.5f;
             vp_oy = (ph - st.rt.color[0]->height * u) * 0.5f;
+            {   // HUD at the screen edges (SKY-85; setting, off by default): the box moves or widens for this draw
+                extern bool widescreen_hud_place(const float *u, uint64_t size, const uint8_t *verts, uint32_t stride, uint32_t count,
+                                                 uint64_t frame, float wide, float *lo, float *hi);
+                const uint32_t stride = st.nstream > 0 ? st.stream[0][0] : 0;
+                const uint64_t first = r->x[1], count = r->x[2];
+                const bool known = !indexed && st.vbuf[0].addr && stride >= 8 && count && count <= 4096 && (first + count) * stride <= st.vbuf[0].size;
+                const float box = st.rt.color[0]->width * u;
+                float lo, hi;
+                if (widescreen_hud_place((const float *)(uintptr_t)st.ubuf[0][0].addr, st.ubuf[0][0].size,
+                                         known ? (const uint8_t *)(uintptr_t)st.vbuf[0].addr + first * stride : NULL, stride,
+                                         known ? (uint32_t)count : 0, renderer_exec_frame(), pw / box, &lo, &hi)) {
+                    vp_ox += (lo + 1.0f) * 0.5f * box;
+                    vp_sx = u * (hi - lo) * 0.5f;
+                }
+            }
         }
     }
     {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
@@ -3575,7 +3684,8 @@ static void draw(CmdRec *r, bool indexed) {
             double x1 = ceil(vx + vw), y1 = ceil(vy + vh);
             vx = floor(vx); vy = floor(vy); vw = x1 - vx; vh = y1 - vy;
         }
-        [enc setViewport:(MTLViewport){vx, vy, vw, vh, zn, zf}];
+        const double v[6] = {vx, vy, vw, vh, zn, zf};
+        if (enc_field(MTL_K_VIEWPORT, viewport, v)) [enc setViewport:(MTLViewport){vx, vy, vw, vh, zn, zf}];
     }
     apply_scissor();
     if (pr->fi->uses_rscale) {  // [0] = render target scale, [1 + i] = scale of texture i
@@ -3583,19 +3693,15 @@ static void draw(CmdRec *r, bool indexed) {
         for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
             rs[1 + i][0] = tex_sc[1][i][0]; rs[1 + i][1] = tex_sc[1][i][1]; rs[1 + i][2] = tex_fr[1][i][0]; rs[1 + i][3] = tex_fr[1][i][1];
         }
-        [enc setFragmentBytes:rs length:(NSUInteger)(1 + pr->fi->ntex) * 16 atIndex:RSCALE_BUFFER_INDEX];
-    }
-    if (pr->fi->uses_tint) {  // the per-draw tint: nothing sets one now (the recolours and highlights were LA's), so it is zero
-        float tint[SHADER_TINT_FLOATS] = {0};
-        [enc setFragmentBytes:tint length:sizeof tint atIndex:19];
+        enc_fragment_bytes(RSCALE_BUFFER_INDEX, rs, (uint32_t)(1 + pr->fi->ntex) * 16);
     }
     for (int s = 0; s < 12; s++) {
         if (!(used_streams & (1u << s))) continue;
         Range v = st.vbuf[s];
-        if (v.addr) bind_guest(enc, true, v.addr, v.size ? v.size : 16, 18 + s);
-        else { static const float zero[4]; [enc setVertexBytes:zero length:16 atIndex:18 + s]; }
+        if (v.addr) bind_guest(0, v.addr, v.size ? v.size : 16, 18 + s);
+        else { static const float zero[4]; enc_vertex_const(18 + s, zero); }
     }
-    if (used_streams & (1u << 31)) { static const float zero[4] = {0, 0, 0, 1}; [enc setVertexBytes:zero length:16 atIndex:30]; }
+    if (used_streams & (1u << 31)) { static const float zero[4] = {0, 0, 0, 1}; enc_vertex_const(30, zero); }
 
     uint32_t inst_all = indexed ? (uint32_t)r->x[6] : (uint32_t)r->x[4], base_all = indexed ? (uint32_t)r->x[5] : (uint32_t)r->x[3];
     if (!inst_all) inst_all = 1;
@@ -3613,9 +3719,9 @@ static void draw(CmdRec *r, bool indexed) {
             [enc drawPrimitives:pt vertexStart:first vertexCount:count instanceCount:inst baseInstance:base_inst];
         } else if (mode == 6 || mode == 7 || mode == 9) {
             uint32_t n;
-            id<MTLBuffer> ib = expand_indices(mode, count, NULL, 0, first, &n);
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:ib
-                     indexBufferOffset:0 instanceCount:inst baseVertex:0 baseInstance:base_inst];
+            const uint64_t ioff = expand_indices(mode, count, NULL, 0, first, &n);
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:ring
+                     indexBufferOffset:ioff instanceCount:inst baseVertex:0 baseInstance:base_inst];
         } else { stat_skipped++; return; }
     } else {
         uint32_t itype = (uint32_t)r->x[1], count = (uint32_t)r->x[2];
@@ -3638,18 +3744,17 @@ static void draw(CmdRec *r, bool indexed) {
                          instanceCount:inst baseVertex:base_vertex baseInstance:base_inst];
         } else {
             uint32_t n;
-            id<MTLBuffer> ib;
+            uint64_t ioff;
             if (native) {  // 8-bit indices: widen
-                uint32_t *w = malloc(count * 4 + 4);
-                for (uint32_t i = 0; i < count; i++) w[i] = ((const uint8_t *)(uintptr_t)iaddr)[i];
-                ib = [dev newBufferWithBytes:w length:count * 4 + 4 options:MTLResourceStorageModeShared];
-                free(w);
+                void *at;
+                ioff = ring_place((uint64_t)count * 4 + 4, &at);
+                for (uint32_t i = 0; i < count; i++) ((uint32_t *)at)[i] = ((const uint8_t *)(uintptr_t)iaddr)[i];
                 n = count;
             } else {
-                ib = expand_indices(mode, count, (const void *)(uintptr_t)iaddr, (int)itype, 0, &n);
+                ioff = expand_indices(mode, count, (const void *)(uintptr_t)iaddr, (int)itype, 0, &n);
                 pt = MTLPrimitiveTypeTriangle;
             }
-            [enc drawIndexedPrimitives:pt indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:ib indexBufferOffset:0
+            [enc drawIndexedPrimitives:pt indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:ring indexBufferOffset:ioff
                          instanceCount:inst baseVertex:base_vertex baseInstance:base_inst];
         }
     }
@@ -4078,6 +4183,7 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         }
+        case CMD_SET_DEPTH_CLAMP: st.depth_clamp = (uint8_t)r->x[0] != 0; break;
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
@@ -4402,7 +4508,6 @@ void renderer_reset(void) {
     for (int i = 0; i < 4; i++) { feedback_tex[i] = NULL; feedback_copy[i] = nil; }
     nfeedback = 0;
     g_cur_fs_hash = 0;
-    last_bias_enc = nil;
     pthread_mutex_lock(&ctr_lock);
     nctr = 0;  // (pending timing counters point into the old boot's memory)
     pthread_mutex_unlock(&ctr_lock);

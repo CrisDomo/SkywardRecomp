@@ -1,7 +1,35 @@
+// (Targets built with RUST_RT=1 use builder/crates/runtime/src/http.rs instead of this file: Makefile.)
 // HTTPS transport for the mod browser: WinHTTP on Windows, CFNetwork on macOS, libcurl on Linux.
 // Kept dependency-light on purpose: these are the platforms' own HTTP stacks except Linux, where libcurl is the
 // small, maintained option named in SKY-45. Everything else in the mod browser is plain C.
 #include "mods_http.h"
+
+#ifdef __ANDROID__
+#include <stdio.h>
+#include <string.h>
+
+void mods_http_defaults(ModsHttpOpts *opts) {
+    if (!opts) return;
+    opts->max_bytes = 64ull << 20;
+    opts->timeout_ms = 30000;
+    opts->progress = NULL;
+    opts->user = NULL;
+    opts->expect_size = 0;
+    opts->md5 = NULL;
+    opts->keep_partial = false;
+}
+void mods_http_forget(const char *path) { (void)path; }  // (nothing is kept here)
+bool mods_http_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink sink, void *user, char *err, size_t err_size) {
+    (void)url; (void)opts; (void)sink; (void)user;
+    if (err && err_size) snprintf(err, err_size, "Online downloads are unavailable in this Android build.");
+    return false;
+}
+bool mods_http_download(const char *url, const char *path, const ModsHttpOpts *opts, char *err, size_t err_size) {
+    (void)url; (void)path; (void)opts;
+    if (err && err_size) snprintf(err, err_size, "Online downloads are unavailable in this Android build.");
+    return false;
+}
+#else
 
 #include <pthread.h>
 #include <stdio.h>
@@ -33,7 +61,11 @@ void mods_http_defaults(ModsHttpOpts *opts) {
     opts->timeout_ms = 30000;
     opts->progress = NULL;
     opts->user = NULL;
+    opts->expect_size = 0;
+    opts->md5 = NULL;
+    opts->keep_partial = false;
 }
+void mods_http_forget(const char *path) { (void)path; }  // (nothing is kept here)
 
 static bool https_url(const char *url) {
     return url && !strncmp(url, "https://", 8) && url[8];
@@ -108,7 +140,7 @@ static bool winhttp_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink 
     }
     if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(req, NULL)) {
-        snprintf(err, err_size, "the download couldn't connect");
+        snprintf(err, err_size, "the download couldn't connect (Windows error %lu)", GetLastError());
         WinHttpCloseHandle(req), WinHttpCloseHandle(conn), WinHttpCloseHandle(session);
         return false;
     }
@@ -206,14 +238,18 @@ static bool apple_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink si
     CFReadStreamSetProperty(stream, CFSTR("kCFStreamPropertyReadTimeout"), ms);
     CFRelease(ms);
     if (!CFReadStreamOpen(stream)) {
-        snprintf(err, err_size, "the download couldn't connect");
+        CFErrorRef ste = CFReadStreamCopyError(stream);
+        snprintf(err, err_size, "the download couldn't connect (CFNetwork error %ld)", ste ? (long)CFErrorGetCode(ste) : 0L);
+        if (ste) CFRelease(ste);
         CFRelease(stream);
         return false;
     }
     CFHTTPMessageRef response = (CFHTTPMessageRef)CFReadStreamCopyProperty(stream, kCFStreamPropertyHTTPResponseHeader);
     CFIndex status = response ? CFHTTPMessageGetResponseStatusCode(response) : 0;
     if (status == 0) {
-        snprintf(err, err_size, "the download couldn't connect");
+        CFErrorRef ste = CFReadStreamCopyError(stream);
+        snprintf(err, err_size, "the download couldn't connect (CFNetwork error %ld)", ste ? (long)CFErrorGetCode(ste) : 0L);
+        if (ste) CFRelease(ste);
         if (response) CFRelease(response);
         CFRelease(stream);
         return false;
@@ -264,6 +300,8 @@ typedef struct {
     const ModsHttpOpts *opts;
     const char *range;
     HttpInfo *info;
+    CURL *c;
+    uint64_t done;
     bool ok;
     char err[160];
     char content_range[128];
@@ -272,7 +310,14 @@ typedef struct {
 static size_t curl_write(char *p, size_t n, size_t m, void *ud) {
     CurlCtx *x = (CurlCtx *)ud;
     size_t len = n * m;
-    if (x->opts->progress && !x->opts->progress(0, 0, x->opts->user)) {
+    curl_off_t size = 0;
+    curl_easy_getinfo(x->c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
+    uint64_t total = size > 0 ? (uint64_t)size : 0;
+    if (total > x->opts->max_bytes || x->done + len > x->opts->max_bytes) {
+        x->ok = false, snprintf(x->err, sizeof x->err, "the download is too large");
+        return 0;
+    }
+    if (x->opts->progress && !x->opts->progress(x->done + len, total, x->opts->user)) {
         x->ok = false, snprintf(x->err, sizeof x->err, "download was cancelled");
         return 0;
     }
@@ -280,6 +325,7 @@ static size_t curl_write(char *p, size_t n, size_t m, void *ud) {
         x->ok = false, snprintf(x->err, sizeof x->err, "the download couldn't be saved");
         return 0;
     }
+    x->done += len;
     return len;
 }
 
@@ -299,7 +345,7 @@ static bool linux_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink si
                       size_t err_size, const char *range, HttpInfo *info) {
     CURL *c = curl_easy_init();
     if (!c) { snprintf(err, err_size, "the download couldn't start"); return false; }
-    CurlCtx ctx = {sink, user, opts, range, info, true, {0}, {0}};
+    CurlCtx ctx = {sink, user, opts, range, info, c, 0, true, {0}, {0}};
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, (long)MAX_REDIRECTS);
@@ -308,7 +354,10 @@ static bool linux_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink si
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
 #endif
     curl_easy_setopt(c, CURLOPT_USERAGENT, "SkywardRecomp/1 (mod browser)");
-    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)opts->timeout_ms);
+    // the limits are on connecting and on silence, never on the whole transfer (a big file takes as long as it takes)
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)opts->timeout_ms);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)(opts->timeout_ms / 1000 ? opts->timeout_ms / 1000 : 1));
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
     if (range) curl_easy_setopt(c, CURLOPT_RANGE, range);
@@ -316,6 +365,8 @@ static bool linux_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink si
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, curl_header);
     curl_easy_setopt(c, CURLOPT_HEADERDATA, &ctx);
+    char ebuf[CURL_ERROR_SIZE] = {0};
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, ebuf);
     CURLcode rc = curl_easy_perform(c);
     long status = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
@@ -332,7 +383,11 @@ static bool linux_get(const char *url, const ModsHttpOpts *opts, ModsHttpSink si
     }
     if (!ctx.ok) { snprintf(err, err_size, "%s", ctx.err); return false; }
     if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, err_size, "download was cancelled"); return false; }
-    if (rc != CURLE_OK) { snprintf(err, err_size, status == 403 ? "the download wasn't available" : "the download couldn't connect"); return false; }
+    if (rc != CURLE_OK) {
+        if (status == 403) snprintf(err, err_size, "the download wasn't available (HTTP 403)");
+        else snprintf(err, err_size, "the download couldn't connect (%s)", ebuf[0] ? ebuf : curl_easy_strerror(rc));
+        return false;
+    }
     return true;
 }
 
@@ -541,3 +596,5 @@ bool mods_http_download(const char *url, const char *path, const ModsHttpOpts *o
     }
     return true;
 }
+
+#endif  // __ANDROID__

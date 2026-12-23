@@ -1,4 +1,4 @@
-// Runner for tools/test_zip_safe.py: one extraction per call, prints OK or the refusal reason (no game data).
+// Runner for builder/crates/repotests/tests/archives_bridge.rs: one extraction per call, prints OK or the refusal reason (no game data).
 #include "zip_safe.h"
 #include "platform.h"  // (Windows: POSIX names through win_compat.h)
 

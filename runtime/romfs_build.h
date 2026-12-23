@@ -25,6 +25,10 @@ typedef struct {
 bool romfs_layout(const char *dir, RomfsLayout *out, char *why, size_t why_size);
 void romfs_layout_free(RomfsLayout *l);
 
+// The hash of an entry's name in the RomFS tables (the game's RomFS code computes the same): parent is the offset of the
+// entry's directory in the directory table. The bucket is this modulo the hash table's entries.
+uint32_t romfs_name_hash(uint32_t parent, const char *name);
+
 // Bytes of file data under dir (the image is about this plus its tables).
 uint64_t romfs_dir_bytes(const char *dir);
 

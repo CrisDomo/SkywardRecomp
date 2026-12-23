@@ -17,6 +17,8 @@ static uint64_t input_buttons_now(void);
 #define RT_ON_RESET(fn) static void fn(void)
 #undef SERVICE
 #define SERVICE(name, fn) static void fn(Service *s, IpcReq *req, IpcResp *resp)
+#include "../runtime/rumble.h"
+#define rumble_smooth_step(cur, target, dt) ((void)(cur), (void)(dt), (target))  // (the ramp has tools/test_rumble_smooth.c)
 #include "../runtime/hle/input.c"
 #include "../runtime/services/hid_set.c"
 #undef NDEBUG
@@ -30,6 +32,8 @@ static Uint32 duration;
 Uint64 SDL_GetTicks(void) { return ticks; }
 SDL_Window *SDL_GetKeyboardFocus(void) { return focus ? (SDL_Window *)1 : NULL; }
 bool menu_is_open(void) { return menu; }
+uint64_t renderer_present_count(void) { return 0; }
+void bridge_poll(uint64_t now) { (void)now; }  // (runtime/bridge.c, off by default)
 bool menu_input_captured(void) { return false; }  // (no overlay menu or name entry up: the keys and pad are the game's)
 Settings g_settings = {.rumble = true, .rumble_strength = 100};  // (the Rumble settings: on, full, as by default)
 void SDL_LockSpinlock(SDL_SpinLock *p) { (void)p; }

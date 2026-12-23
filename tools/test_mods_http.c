@@ -1,5 +1,5 @@
 /* HTTPS browser transport (runtime/mods/mods_http.h): HTTPS-only, size cap, cancel and a real GET.
-   Run: python tools/test_mods_http.py  (Windows: MSYS2 UCRT64 bash with /ucrt64/bin on PATH). */
+   Run: cargo test -p skyward-repotests --test native_tests mods_http  (Windows: MSYS2 UCRT64 bash with /ucrt64/bin on PATH). */
 #include "mods/mods_http.h"
 
 #include <stdio.h>
@@ -29,6 +29,14 @@ int main(void) {
 
     if (mods_http_get("http://gamebanana.com/mods", &opts, append, &b, err, sizeof err) ||
         !strstr(err, "HTTPS")) { fprintf(stderr, "http scheme must be refused: %s\n", err); return 1; }
+    // #88: a refused connection must say why (the transport's own detail), not only "couldn't connect".
+    {
+        ModsHttpOpts o2;
+        mods_http_defaults(&o2);
+        o2.timeout_ms = 5000;
+        if (mods_http_get("https://127.0.0.1:1/mod.zip", &o2, append, &b, err, sizeof err) ||
+            !strstr(err, "127.0.0.1")) { fprintf(stderr, "refused connection must carry the reason: %s\n", err); return 1; }
+    }
     if (!getenv("LARECOMP_MODS_LIVE")) { printf("SKIP live GET (set LARECOMP_MODS_LIVE=1)\n"); free(b.buf); return 0; }
     opts.max_bytes = 4;
     if (mods_http_get(URL, &opts, append, &b, err, sizeof err) ||

@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: tools/zig_slim.sh <game code flags>: the Windows release's compiler, build/zig-slim/ (shipped as zig/), made
+# usage: tools/zig_slim.sh <game code flags>: the Windows release's compiler, build/zig-slim/ packed as build/zig-slim.7z (shipped as zig.7z), made
 # from tools/fetch_zig.sh's build/zig/. The full zig compiles the MinGW C runtime and its own runtime library from
 # ~4000 source files on the player's machine at the first link; here they are built once, ahead of time, and only
 # what building the game code reads is kept:
@@ -71,4 +71,20 @@ $O/zig.exe cc "${flags[@]}" -Iruntime '-DGAMELIB_ID="0"' -c tools/gamelib_entry.
     -OUT:probe2.dll dll.o host.a) || { echo "tools/zig_slim.sh: the slim zig's link failed"; exit 1; }
 built=$(find $W/cache2 -name '*.lib' | wc -l)
 [ "$built" = 0 ] || { echo "tools/zig_slim.sh: the slim zig still built $built libraries"; exit 1; }
-echo "build/zig-slim: $n headers, $(ls $O/rt | wc -l) runtime files, $(find $O -type f | wc -l) files, $(du -sh $O | cut -f1)"
+# 4. one archive for the release: 7z (LZMA2, ~33 MB; bsdtar's 7z writer is ~39 MB) keeps the 190 MB compiler small
+rm -f "$O.7z"
+Z7=
+if command -v 7z >/dev/null 2>&1; then Z7=7z
+elif command -v 7za >/dev/null 2>&1; then Z7=7za
+elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then Z7="/c/Program Files/7-Zip/7z.exe"
+elif [ -x "/c/Program Files (x86)/7-Zip/7z.exe" ]; then Z7="/c/Program Files (x86)/7-Zip/7z.exe"
+fi
+if [ -n "$Z7" ]; then
+    (cd "$(dirname "$O")" && "$Z7" a -t7z -m0=LZMA2 -mx=9 -mmt="$(nproc 2>/dev/null || echo 1)" "$(basename "$O").7z" "$(basename "$O")" >/dev/null)
+elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar --format=7zip -cf "$O.7z" -C "$(dirname "$O")" "$(basename "$O")"
+else
+    echo "tools/zig_slim.sh: need 7z or bsdtar to pack $(basename "$O").7z" >&2; exit 1
+fi
+[ -s "$O.7z" ] || { echo "tools/zig_slim.sh: packing $O.7z failed" >&2; exit 1; }
+echo "build/zig-slim: $n headers, $(ls $O/rt | wc -l) runtime files, $(find $O -type f | wc -l) files, $(du -sh $O | cut -f1); archive $(du -h $O.7z | cut -f1)"

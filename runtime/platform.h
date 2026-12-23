@@ -28,8 +28,13 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi);
 // reset for the range. Returns the count (max: maybe more), or -1 where there is no tracking (macOS, older Linux).
 // Page size: *page.
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 void plat_write_tracking_off(const char *why);  // tracking off from now on (unless LARECOMP_WRITE_TRACKING=1)
+#endif
+#ifdef _WIN32
+bool plat_under_wine(void);  // Wine / Proton: a Linux kernel and Linux GPU drivers under the Windows build
+#endif
+#ifdef __linux__
 // Tracking of [lo, hi) by mprotect + SIGSEGV instead (memory the kernel's can't watch: the heap as driver memory);
 // LARECOMP_SOFT_WRITE_TRACKING=0: off
 void plat_soft_write_tracking(uint64_t lo, uint64_t hi);
@@ -83,6 +88,11 @@ void plat_terminate(void);  // end the process now, skipping DLL teardown (exit 
 // Child processes (seed generator, game-file extraction). stdout + stderr go to log_path (NULL = /dev/null).
 typedef intptr_t PlatProc;  // 0 = failed to start
 PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log);
+// The same, started in the folder cwd (a tool that looks for its files in its working folder: a randomizer's generator).
+PlatProc plat_spawn_in(const char *cwd, const char *const argv[], const char *log_path, bool append_log);
+// stdio.h:
+// plat_spawn with the child's stdin opened from `stdin_path` (a compiler reading `-x ir -c -`).
+PlatProc plat_spawn_stdin(const char *const argv[], const char *log_path, bool append_log, const char *stdin_path);
 int plat_proc_wait(PlatProc p, bool block);  // exit code, or -1 while still running (block = false)
 #define PLAT_PROC_SIGNALED 256               // + N: ended by signal N instead of exiting (not on Windows)
 #define PLAT_PROC_FAST_FAIL 512              // Windows: ended by a security check (0xC0000409, e.g. Control Flow Guard)
@@ -101,10 +111,8 @@ bool plat_process_running(const char *const *names, char *found, size_t n);
 bool plat_onedrive_synced(const char *dir);
 #ifdef _WIN32
 #define PLAT_EXE_SUFFIX ".exe"
-#define PLAT_VENV_PYTHON "venv/Scripts/python.exe"  // relative to the venv's parent
 #else
 #define PLAT_EXE_SUFFIX ""
-#define PLAT_VENV_PYTHON "venv/bin/python"
 #endif
 
 // ---- diagnostics
@@ -112,7 +120,8 @@ bool plat_onedrive_synced(const char *dir);
 const char *plat_symbol(uint64_t pc, uint64_t *offset);
 bool plat_module_name(uint64_t pc, char *out, size_t n);  // the file of the module (exe / library / driver) holding pc
 void plat_print_backtrace(void);
-void plat_fatal_notice(void);  // a fatal error is about to end the process: tell the user (Windows release: message box)
+void plat_fatal_notice(void);
+const char *plat_log_path(void);  // this session's log file ("": the output goes to a terminal)  // a fatal error is about to end the process: tell the user (Windows release: message box)
 // Something the player should know that doesn't stop the game (a save that failed): the same dialog as
 // plat_fatal_notice, as a warning, from its own thread so the game keeps running. Like it, only shown when started as
 // the app (a terminal / test run has the log).

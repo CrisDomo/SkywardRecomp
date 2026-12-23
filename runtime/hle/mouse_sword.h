@@ -92,6 +92,7 @@ typedef struct MouseSword {
     uint64_t flick_start, flick_until, thrust_until;  // the flick deflects from flick_start; before it the stick rests
     uint64_t bash_until, bash_cooldown_until;
     uint64_t wheel_until;       // the item wheel's stick is held until here (R just came up)
+    bool wheel_open;            // the wheel is held: opening resets the stick to centre
     float point_x, point_y;     // sword pointing: the stick as the game gets it (it chases point_tx/ty at a limited speed)
     float point_tx, point_ty;   // ... and where the mouse has put it
     uint64_t point_ms;          // the last step in or ramping out of pointing mode
@@ -241,19 +242,19 @@ static inline MouseOut mouse_sword_step(MouseSword *m, MouseBtns b, MouseCfg c, 
     // The item wheel (R held) takes the mouse as a right stick, with or without the sword gestures.
     const bool wheel = b.wheel && (c.camera || c.combat);
     const bool point = b.point && (c.camera || c.combat);
-    bool lmb_edge = b.lmb && !m->lmb, lmb_release = !b.lmb && m->lmb;
-    bool mmb_edge = b.mmb && !m->mmb, rmb_edge = b.rmb && !m->rmb;
     if (!c.combat) {
         b = (MouseBtns){0};  // also lets the edge state fall back so a re-enable starts clean
         m->queued_slash = false;
         m->seq_n = m->seq_i = 0;
         m->dragging = false;  // a drag cut short by turning combat off attacks with nothing
     }
+    bool lmb_edge = b.lmb && !m->lmb, lmb_release = !b.lmb && m->lmb;
+    bool mmb_edge = b.mmb && !m->mmb, rmb_edge = b.rmb && !m->rmb;
     m->lmb = b.lmb;
     m->mmb = b.mmb;
     m->rmb = b.rmb;
 
-    if (mmb_edge && !wheel && !point) {
+    if (mmb_edge && !wheel) {
         m->thrust_until = now_ms + MS_THRUST_MS;
         m->queued_slash = false;
         m->seq_n = m->seq_i = 0;
@@ -270,11 +271,36 @@ static inline MouseOut mouse_sword_step(MouseSword *m, MouseBtns b, MouseCfg c, 
     o.zl = b.rmb;
     o.r = b.rmb && c.rmb_r;
 
+    if (!wheel) m->wheel_open = false;
     if (b.aim || wheel) {
         // Aim / item wheel: motion since the last step moves a stick position clamped to the circle. 300 px = full
         // deflection when aiming; the wheel only needs a direction, so it takes MS_WHEEL_PX.
-        const float k = c.sens * (float)MS_STICK / (wheel ? (float)MS_WHEEL_PX : 300.0f);
-        o.zl = o.r = b.rmb;
+        const float k = c.sens * (float)MS_STICK / (wheel && !b.aim ? (float)MS_WHEEL_PX : 300.0f);
+        if (wheel && !b.aim) {
+            if (!m->wheel_open) {
+                m->wheel_open = true;
+                m->aim_x = m->aim_y = 0;
+                m->dragging = false;
+                m->queued_slash = false;
+                m->seq_n = m->seq_i = 0;
+            }
+            m->aim_x += m->pend_x * k;
+            m->aim_y -= m->pend_y * k;
+            const float len = ms_len(m->aim_x, m->aim_y);
+            if (len > (float)MS_STICK) {
+                m->aim_x *= (float)MS_STICK / len;
+                m->aim_y *= (float)MS_STICK / len;
+            }
+            m->pend_x = m->pend_y = 0;
+            m->count = 0;
+            m->raw_dx = m->raw_dy = 0;
+            o.rx = ms_i32(m->aim_x);
+            o.ry = ms_i32(m->aim_y);
+            o.no_cam = o.no_look = true;
+            o.use_item = false;
+            m->wheel_until = now_ms + MS_WHEEL_HOLD_MS;
+            return o;
+        }
     }
 
     if (b.aim) {
@@ -297,8 +323,7 @@ static inline MouseOut mouse_sword_step(MouseSword *m, MouseBtns b, MouseCfg c, 
         o.no_cam = true;
         o.no_look = true;  // the mouse is the stick now: the camera must not turn with it
         m->raw_dx = m->raw_dy = 0;
-        o.use_item = b.lmb && !wheel;
-        if (wheel) m->wheel_until = now_ms + MS_WHEEL_HOLD_MS;
+        o.use_item = b.lmb;
         return o;
     }
     if (now_ms < m->wheel_until) {
@@ -313,6 +338,7 @@ static inline MouseOut mouse_sword_step(MouseSword *m, MouseBtns b, MouseCfg c, 
         o.no_cam = o.no_look = true;
         return o;
     }
+    m->aim_x = m->aim_y = 0;
     // Sword pointing: the mouse moves a stick position (200 px = full), and the stick chases it at a limited speed. The
     // game reads a fast stick as a swing, so the stick is never allowed to move that fast, in or out of the mode: held
     // up it charges a skyward strike, held out it points the sword. The mouse buttons keep their other jobs (RMB
@@ -447,11 +473,11 @@ static inline MouseOut mouse_sword_step(MouseSword *m, MouseBtns b, MouseCfg c, 
         const uint64_t since = quiet_until > swing_end ? quiet_until : swing_end;
         ms_sum(m, now_ms, MS_CAM_WINDOW_MS, since, &sx, &sy);
         const float k = c.sens * (float)MS_STICK / (MS_CAM_WINDOW_MS * 2.0f);
-        o.rx = ms_i32(sx * k);
-        o.ry = ms_i32(-sy * k);
+        o.cam_rx = ms_i32(sx * k);
+        o.cam_ry = ms_i32(-sy * k);
         o.look = (sx != 0 || sy != 0);   // camera motion present; deliberately no no_cam
     }
-    o.no_look = b.lmb || now_ms < m->flick_until || now_ms < m->thrust_until;
+    o.no_look = b.lmb || now_ms < m->flick_until || now_ms < m->thrust_until || now_ms < quiet_until;
     if (o.no_look) m->raw_dx = m->raw_dy = 0;
     // RMB + LMB together: the shield (R) drops for the swing, ZL keeps the target; R returns once LMB is up.
     // The slash comes on release now, so the shield must stay down past the flick too: R coming back as the flick ends

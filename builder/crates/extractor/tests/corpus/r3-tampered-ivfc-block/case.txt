@@ -1,0 +1,9 @@
+flat 1
+success 0
+reason IVFC level 5 block 0 failed
+base base.dnsp
+update -
+keys -
+mtime 1700000000
+run 1 update 0 tamper 0
+run 2 update 0 tamper 0

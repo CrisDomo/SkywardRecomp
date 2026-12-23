@@ -1,4 +1,4 @@
-// When the Vulkan pipeline cache is written while playing (runtime/nvn/vulkan/pcache_policy.h). tools/test_pcache.py.
+// When the Vulkan pipeline cache is written while playing (runtime/nvn/vulkan/pcache_policy.h). builder/crates/repotests/tests/ctests.rs.
 #include <stdio.h>
 
 #include "nvn/vulkan/pcache_policy.h"

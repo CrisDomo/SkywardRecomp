@@ -32,6 +32,3 @@ void renderer_slow_counters(uint64_t *submits, uint64_t *gpu_wait_ns, uint64_t *
 // (pace.c) once per presented frame on the presenting (game) thread, with the present's time and that thread's CPU
 // time, both read there already
 void slow_frame_present(uint64_t now_ns, uint64_t thread_cpu_ns);
-
-// (framepace.c) total ns spent compiling pipelines/shaders and translating shaders across all threads
-uint64_t slow_shader_build_ns(void);

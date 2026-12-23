@@ -1,4 +1,4 @@
-Hook points: instructions of the game's code that call into the runtime (tools/patches.py HOOKS). The generated
+// Hook points: instructions of the game's code that call into the runtime (builder/crates/sem/src/patches.rs HOOKS). The generated
 // code at a hook site runs `rt_hook(c, site)` first; what a hook does lives here, so changing it rebuilds the app,
 // not the game code.
 //
@@ -8,11 +8,12 @@ Hook points: instructions of the game's code that call into the runtime (tools/p
 #include "../game_addresses.h"
 #include "../rt.h"
 #include "../settings.h"
+#include "game_guards.h"
 #include "ss_cheats.h"
 #include <math.h>
 #include <stdlib.h>
 
-// Native mouse look (tools/patches.py HOOKS at GA(MOUSELOOK_POLAR_SITE), f_7000b51e38's polar->position conversion). The mouse
+// Native mouse look (builder/crates/sem/src/patches.rs HOOKS at GA(MOUSELOOK_POLAR_SITE), f_7000b51e38's polar->position conversion). The mouse
 // motion built up since the last frame (taken from runtime/hle/input.c) is added to the stack pitch/yaw before they are
 // converted to the camera position, so it turns the camera 1:1 with no easing and persists across frames (next frame
 // re-derives the angles from the written position).
@@ -31,7 +32,8 @@ static void rt_mouselook_polar(Cpu *c) {
     if (dyaw == 0.0f && dpitch == 0.0f) return;  // nothing to add: the game's own angles are left exactly as they are
     float *pitch = (float *)(uintptr_t)(c->sp + 0x15c);
     float *yaw   = (float *)(uintptr_t)(c->sp + 0x160);
-    *yaw = remainderf(*yaw + dyaw * 57.29578f, 360.0f);
+    // +yaw orbits the camera left around the target (the polar conversion's x = r cos(v) sin(yaw)): mouse right is -yaw.
+    *yaw = remainderf(*yaw - dyaw * 57.29578f, 360.0f);
     // The mouse may not push the pitch past +-60 degrees, but a pitch the game has put beyond that is never pulled back.
     const float dp = dpitch * 57.29578f;
     float np = *pitch + dp;
@@ -49,10 +51,10 @@ int rt_hook(Cpu *c, uint64_t site) {
         if (r) return r;
     }
     if (g_ga && GA(MOUSELOOK_POLAR_SITE) && site == GA(MOUSELOOK_POLAR_SITE)) rt_mouselook_polar(c);
-    return 0;                                            // (the site's own instruction still runs)
+    return game_guard_hook(c, site);  // (mostly 0: the site's own instruction still runs)
 }
 
-// tools/patches.py's SS HD cheat sites: each keeps its own instruction when the menu's setting is off.
+// builder/crates/sem/src/patches.rs's SS HD cheat sites: each keeps its own instruction when the menu's setting is off.
 int rt_ss_invincible(void) { return g_settings.cheat_invincible; }
 float rt_ss_move_speed(void) { return ss_speed(g_settings.cheat_move_speed); }
 float rt_ss_run_speed(void) { return ss_speed(g_settings.cheat_run_speed); }

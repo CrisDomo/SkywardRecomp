@@ -1,4 +1,4 @@
-// Static checks for the graphics engine capability table (no game files, no GPU). tools/test_gpu_caps.py compiles and
+// Static checks for the graphics engine capability table (no game files, no GPU). builder/crates/repotests/tests/source_rules.rs compiles and
 // runs it once for this host and once with -D__APPLE__, so the macOS gate is checked on any machine.
 #include "nvn/gpu_caps.h"
 

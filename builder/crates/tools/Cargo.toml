@@ -1,0 +1,17 @@
+[package]
+name = "skyward-tools"
+version = "0.1.0"
+edition = "2021"
+
+# Developer, build and CI tools that were Python scripts (docs/python-audit.md): one binary, one subcommand each.
+[[bin]]
+name = "skytools"
+path = "src/main.rs"
+
+[dependencies]
+skyward-extractor = { path = "../extractor" }
+md-5 = "0.10"
+regex = "1"
+sha2 = "0.10"
+skyward-image = { path = "../image" }
+skyward-lift = { path = "../lift" }

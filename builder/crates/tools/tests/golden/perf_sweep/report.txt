@@ -1,0 +1,7 @@
+level                  locator                            minfps maxms passes/f skip/f xlate/s
+F000                                                    1   30.0    99      0.0    0.0     0.0 
+F000                                                   12   50.0    40      0.2    0.0     4.5 
+L                      loc                                  59.0    18      0.3    0.1     9.0 (level F000)
+F000                   x                                    61.0    26      0.0    0.0     0.0 (level OTHER)
+B                                                       0 no data
+F000                                                    2 no data (crash)

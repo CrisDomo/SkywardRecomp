@@ -11,10 +11,11 @@
 #   - dry run from a branch (a dispatch needs this file on main): git tag ci-test-1 && git push origin ci-test-1 -> a prerelease
 #   - Actions -> Release (auto) -> Run workflow, tag (+ ref: branch or commit; default: the chosen branch's head);
 #     also the way to re-run a release whose run failed (a re-run of the same tag replaces its files and notes)
+#     With "publish" off it builds and checks every package of a branch and leaves them as the run's artifacts: no tag,
+#     no release (tag: ci-test-<anything>).
 #   - a release published by hand on GitHub: the files are added to it, its own notes stay on top
 # A real release (not test-* / ci-test-*) must be built from a commit on main. Tags test-* / ci-test-* make a prerelease
-# (ci-test-*: may differ from LARECOMP_VERSION, a dry run of this file). release.yml keeps its own macOS job on the
-# maintainer's Tart VM, by hand.
+# (ci-test-*: may differ from LARECOMP_VERSION, a dry run of this file).
 name: Release (auto)
 on:
   release:
@@ -30,6 +31,10 @@ on:
         description: 'Branch or commit to build (default: the chosen branch head)'
         required: false
         default: ''
+      publish:
+        description: 'Publish the release (off: only test, build and check every package; no tag, no release)'
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:  # (one run per tag at a time)
@@ -58,7 +63,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # a release that already has its files (made by a tag-push run, or a draft of release.yml, then published) is left alone;
+          # a release that already has its files (made by a tag-push run, or by hand and then published) is left alone;
           # read live, since a run queued behind the tag-push run of the same tag must see that one's files
           if [ "$EVENT" = release ] && gh release view "$TAG" --json assets -q '.assets[].name' | grep -q -e '-windows\.zip$'; then
             echo "skip=true" >> "$GITHUB_OUTPUT"; echo "$TAG already has a Windows zip"; exit 0
@@ -106,20 +111,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.check.outputs.sha }}
-      - name: Game-file detection
-        run: python3 tools/test_game_find.py
-      - name: Build scheduler resume
-        run: python3 tools/test_gamebuild_resume.py
-      - name: Build cache
-        run: python3 tools/test_build_cache.py
-      - name: Game-files delete guard
-        run: DEPS="/opt/sdl3" python3 tools/test_delete_guard.py
-      - name: Update (1.0.1) RomFS merge
-        run: |
-          python3 -m venv build/ci-venv
-          build/ci-venv/bin/python -m pip install -q cryptography zstandard
-          build/ci-venv/bin/python tools/test_extract_update.py
-          build/ci-venv/bin/python tools/test_nup.py
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Release gate tests (game-file detection, build scheduler resume, build cache, delete guard)
+        env:
+          DEPS: /opt/sdl3
+        run: cargo test --locked --manifest-path builder/Cargo.toml -p skyward-repotests -- game_find gamebuild_resume build_cache delete_guard
 
   windows:
     needs: [check, tests]
@@ -135,21 +131,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.check.outputs.sha }}
-      # the generator helpers are frozen from a python.org-style CPython 3.12 (MSYS2's Python has no oead wheel)
-      - uses: actions/setup-python@v5
-        id: py
-        with:
-          python-version: '3.12'
       # MSYS2 UCRT64 as tools/setup_windows.ps1 sets it up (minus the debugger / validation layers; no FFmpeg:
       # the release links make deps-windows' LGPL one), nasm for FFmpeg's VP9 assembly, zip / unzip for the
-      # release zip and the compiler download; python for the tests, as ci.yml's Windows job has it
+      # release zip and the compiler download
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: true
           install: make git curl tar xz diffutils zip unzip
-          pacboy: clang:p lld:p binutils:p python:p python-cryptography:p sdl3:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
-            vulkan-memory-allocator:p nasm:p libarchive:p
+          pacboy: clang:p lld:p binutils:p rust:p sdl3:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
+            vulkan-memory-allocator:p nasm:p libarchive:p meson:p ninja:p
       # MSYS2 ships clang, clang++, clang-cpp and clang-cl as hardlinks of one file, and LLVM takes the driver mode from
       # the name GetModuleFileNameW returns, which can be another link's: a bare clang then compiled C as C++
       # ("treating 'c' input as 'c++'", 2026-12-02). Give each name its own copy
@@ -157,13 +148,7 @@ jobs:
       - name: Separate the clang drivers
         run: for n in clang clang++ clang-cpp; do f=$MINGW_PREFIX/bin/$n.exe; cp "$f" "$f.new"; mv -f "$f.new" "$f"; done
       - name: Tests on Windows (junctions, paths)
-        run: |
-          python3 tools/test_game_find.py
-          python3 tools/test_build_cache.py
-          python3 tools/test_gamebuild_resume.py
-          python3 tools/test_delete_guard.py
-          python3 tools/test_extract_update.py
-          python3 tools/test_nup.py
+        run: cargo test --locked --manifest-path builder/Cargo.toml -p skyward-repotests -- game_find build_cache gamebuild_resume delete_guard
       - name: Deps cache
         id: deps
         uses: actions/cache/restore@v4
@@ -184,36 +169,29 @@ jobs:
       # the game code generator and the .nsp extractor (the start screen's setup)
       - name: Generator helpers
         run: |
-          PY=$(cygpath -u '${{ steps.py.outputs.python-path }}')
-          make gen-helper RANDO_PY="$PY" && make extract-helper RANDO_PY="$PY"
+          make gen-helper extract-helper
       - name: Compiler for the player's machine
         run: tools/fetch_zig.sh
       # (make dist: the exe holds no game code, no GPL codec libraries)
       # NVIDIA DLSS / DLAA and DLSS Frame Generation (x86-64 only: NVIDIA ships no ARM64 build): the pinned SDK,
-      # sha256-checked; make dist ships its runtimes, nvngx_dlss.dll and nvngx_dlssg.dll, next to the exe with NVIDIA's
-      # license (redistribution allowed by the owner's agreement)
+      # sha256-checked, to compile the engine in; its runtime DLLs are not shipped in the zip (players download them)
       - name: NVIDIA DLSS SDK
         run: |
           tools/fetch_ngx.sh build/ngx-sdk
-          test -f build/ngx-sdk/nvngx_dlssg.dll  # (DLSS Frame Generation's runtime: the release asserts it in the zip)
           echo "LARECOMP_NGX_SDK=$(cygpath -m build/ngx-sdk)" >> "$GITHUB_ENV"
-      # AMD FSR 3.1 / 4 (x64 only): the pinned FidelityFX SDK DLLs, sha256-checked, into build/; make dist ships them
-      - name: AMD FSR DLLs
-        run: tools/fetch_fsr.sh
       - name: Release zip
         run: make -j"$(nproc)" dist
       - name: No game files or generated C
         run: |
           D="build/dist/SkywardRecomp"
           bad=$(find "$D" -type d \( -name extracted -o -name 'generated*' -o -name exefs -o -name romfs \);
-                find "$D" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c'; find "$D" -name 'skywardgame*')
+                find "$D" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c' ! -path '*/gamelib-src/simd_ffi.c' ! -path '*/gamelib-src/excl_ffi.c'; find "$D" -name 'skywardgame*')
           [ -z "$bad" ] || { echo "::error::must not ship: $bad"; exit 1; }
           # (RecompLauncher's setup, next to the exe: README "How to play")
           [ -f "$D/recomplauncher.json" ] || { echo "::error::no recomplauncher.json in the zip"; exit 1; }
-          [ -f "$D/nvngx_dlss.dll" ] || { echo "::error::no nvngx_dlss.dll (DLSS) in the zip"; exit 1; }
-          [ -f "$D/nvngx_dlssg.dll" ] || { echo "::error::no nvngx_dlssg.dll (DLSS Frame Generation) in the zip"; exit 1; }
-          [ -f "$D/NVIDIA-DLSS-LICENSE.txt" ] || { echo "::error::no NVIDIA-DLSS-LICENSE.txt (DLSS and DLSS-G runtimes) in the zip"; exit 1; }
-          [ -f "$D/amd_fidelityfx_upscaler_vk.dll" ] || { echo "::error::no amd_fidelityfx_upscaler_vk.dll (FSR) in the zip"; exit 1; }
+          for f in nvngx_dlss.dll nvngx_dlssg.dll amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll; do
+            [ ! -e "$D/$f" ] || { echo "::error::$f must not be in the zip (the player downloads it)"; exit 1; }
+          done
           ls -la build/dist
       # the zip itself, unpacked: its generator starts, its compiler builds the game code entry
       - name: Package smoke check
@@ -221,6 +199,17 @@ jobs:
           mkdir build/smoke-win
           unzip -q build/dist/SkywardRecomp-*-windows.zip -d build/smoke-win
           tools/smoke_package.sh build/smoke-win/SkywardRecomp
+      # every installed 0.9.0 updates itself to this zip: its own helper, on real Windows, over its own package
+      - name: Download 0.9.0 and its updater
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.9.0 -R $env:GITHUB_REPOSITORY -p SkywardRecomp-v0.9.0-windows.zip -D build/v090
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$env:GITHUB_REPOSITORY/contents/runtime/ui/update_install.h?ref=v0.9.0" > build/v090/update_install.h
+      - name: Update from 0.9.0
+        run: bash tools/test_update_from_090.sh build/v090/SkywardRecomp-v0.9.0-windows.zip build/dist/SkywardRecomp-*-windows.zip build/v090/update_install.h
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -228,113 +217,15 @@ jobs:
           if-no-files-found: error
           compression-level: 0  # (already compressed)
 
-  # Native Windows ARM64 (ci-arm64.yml is the same build, by hand). Its own job: MSYS2's CLANGARM64 packages and an
-  # ARM64 Python, and tools/arm64_pe_audit.py proves every exe and DLL in the zip is ARM64.
+  # Native Windows ARM64, on a runner of its own: ci-arm64.yml, which also proves every exe and DLL in the zip is ARM64
   windows-arm64:
     needs: [check, tests]
     if: needs.check.outputs.skip != 'true'
-    runs-on: windows-11-arm
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.check.outputs.sha }}
-      - name: Verify native ARM64 host
-        shell: pwsh
-        run: |
-          $os = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-          # (Windows 11 ARM PowerShell says "Arm64"; PROCESSOR_ARCHITEW6432 is set only under x64 emulation)
-          if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -or "$os" -notmatch '^Arm') {
-            throw "not a native ARM64 host: $env:PROCESSOR_ARCHITECTURE / $env:PROCESSOR_ARCHITEW6432 / $os"
-          }
-      - name: MSYS2 CLANGARM64 toolchain and dependencies
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANGARM64
-          update: false
-      # setup-msys2's own update failed on the arm64 image: the keyring had not trusted the MSYS2 signing key yet
-      # ("signature ... is unknown trust"); populate it first, then update and install (full CLANGARM64 package names)
-      # the first update upgrades pacman/msys2-runtime and then closes every MSYS2 process, its own shell included (exit 1):
-      # run it alone and let the next step's update show any real failure (an untrusted key fails there again)
-      - name: MSYS2 keyring and core update
-        shell: pwsh
-        run: |
-          msys2 -c 'pacman-key --populate msys2 && pacman -Syuu --noconfirm'
-          exit 0
-      - name: MSYS2 update and packages
-        shell: msys2 {0}
-        run: |
-          pacman -Syuu --noconfirm
-          pacman -S --needed --noconfirm make git python pkgconf nasm curl tar xz unzip zip diffutils mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-sdl3 mingw-w64-clang-aarch64-vulkan-headers mingw-w64-clang-aarch64-vulkan-loader mingw-w64-clang-aarch64-vulkan-memory-allocator mingw-w64-clang-aarch64-shaderc mingw-w64-clang-aarch64-spirv-headers mingw-w64-clang-aarch64-spirv-tools mingw-w64-clang-aarch64-libarchive mingw-w64-clang-aarch64-capstone mingw-w64-clang-aarch64-unicorn
-      # MSYS2 ships clang, clang++, clang-cpp and clang-cl as hardlinks of one file, and LLVM takes the driver mode from
-      # the name GetModuleFileNameW returns, which can be another link's: a bare clang then compiled C as C++
-      # ("treating 'c' input as 'c++'", 2026-12-02). Give each name its own copy
-      # (clang-cl is then the last name left on the original file; replacing it failed with "Permission denied")
-      - name: Separate the clang drivers
-        run: for n in clang clang++ clang-cpp; do f=$MINGW_PREFIX/bin/$n.exe; cp "$f" "$f.new"; mv -f "$f.new" "$f"; done
-      - uses: actions/setup-python@v5
-        id: py
-        with:
-          python-version: '3.12'
-          architecture: arm64  # (the image's own py -3.12 is x64 under emulation: PyInstaller would make x64 helpers)
-      - name: Host Python (ARM64) for the PyInstaller helpers
-        shell: pwsh
-        run: |
-          $py = '${{ steps.py.outputs.python-path }}'
-          & $py -c "import platform, struct; print('python', platform.python_version(), platform.machine(), struct.calcsize('P')*8)"
-          & $py -c "import platform; raise SystemExit(0 if platform.machine().lower() in ('arm64','aarch64') else 1)"
-          if ($LASTEXITCODE -ne 0) { throw "Python is not ARM64" }
-          "PY=$($py -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Deps cache
-        id: deps
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            build/deps-win-aarch64
-            !build/deps-win-aarch64/src
-          key: deps-windows-arm64-${{ hashFiles('tools/build_deps_windows_arm64.sh') }}
-      - name: Download and verify ARM64 Zig 0.17.0
-        run: |
-          env ZIG_TARGET=aarch64-windows bash tools/fetch_zig.sh
-          python3 tools/arm64_pe_audit.py --file build/zig/zig.exe
-      - name: LGPL FFmpeg ARM64 dependency prefix
-        run: make ARCH=aarch64 deps-windows
-      - uses: actions/cache/save@v4
-        if: steps.deps.outputs.cache-hit != 'true'
-        with:
-          path: |
-            build/deps-win-aarch64
-            !build/deps-win-aarch64/src
-          key: ${{ steps.deps.outputs.cache-primary-key }}
-      - name: Build the ARM64 app
-        run: |
-          make ARCH=aarch64 DEPS="$PWD/build/deps-win-aarch64" -j"$(nproc)" build/skywardrecomp.exe  # (the LGPL FFmpeg from the ARM64 deps)
-          python3 tools/arm64_pe_audit.py --file build/skywardrecomp.exe
-      - name: Build ARM64 PyInstaller helpers
-        run: |
-          make ARCH=aarch64 RANDO_PY="$PY" gen-helper extract-helper
-          python3 tools/arm64_pe_audit.py --file build/helper/skywardgen/skywardgen.exe
-          python3 tools/arm64_pe_audit.py --file build/helper/skywardextract/skywardextract.exe
-      - name: Release zip
-        run: make ARCH=aarch64 dist
-      - name: Package architecture audit
-        run: python3 tools/arm64_pe_audit.py build/dist/SkywardRecomp-aarch64 --report build/dist/arm64-package-report.txt
-      - name: Package smoke check
-        run: bash tools/smoke_package.sh build/dist/SkywardRecomp-aarch64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-arm64
-          path: |
-            build/dist/*-windows-aarch64.zip
-            build/dist/arm64-package-report.txt
-          if-no-files-found: error
-          compression-level: 0
+    uses: ./.github/workflows/ci-arm64.yml
+    with:
+      ref: ${{ needs.check.outputs.sha }}
 
-  # Each arch on a runner of its own arch: tools/linux/appimage.sh then builds everything natively in one container
-  # (as release.yml; there the macOS .dmg joins them by hand).
+  # Each arch on a runner of its own arch: tools/linux/appimage.sh then builds everything natively in one container.
   linux:
     needs: [check, tests]
     if: needs.check.outputs.skip != 'true'
@@ -370,14 +261,10 @@ jobs:
         run: |
           A=build/linux/${{ matrix.arch }}/AppDir
           bad=$(find "$A" -type d \( -name extracted -o -name 'generated*' -o -name exefs -o -name romfs \);
-                find "$A" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c'; find "$A" -name 'skywardgame*')
+                find "$A" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c' ! -path '*/gamelib-src/simd_ffi.c' ! -path '*/gamelib-src/excl_ffi.c'; find "$A" -name 'skywardgame*')
           [ -z "$bad" ] || { echo "::error::must not ship: $bad"; exit 1; }
-          [ "${{ matrix.arch }}" != x86_64 ] || ls "$A"/usr/bin/libnvidia-ngx-dlss.so.* >/dev/null ||
-            { echo "::error::no libnvidia-ngx-dlss.so (DLSS) in the AppImage"; exit 1; }
-          [ "${{ matrix.arch }}" != x86_64 ] || ls "$A"/usr/bin/libnvidia-ngx-dlssg.so.* >/dev/null ||
-            { echo "::error::no libnvidia-ngx-dlssg.so (DLSS Frame Generation) in the AppImage"; exit 1; }
-          [ "${{ matrix.arch }}" != x86_64 ] || [ -f "$A/usr/bin/NVIDIA-DLSS-LICENSE.txt" ] ||
-            { echo "::error::no NVIDIA-DLSS-LICENSE.txt (DLSS and DLSS-G runtimes) in the AppImage"; exit 1; }
+          [ "${{ matrix.arch }}" != x86_64 ] || ! ls "$A"/usr/bin/libnvidia-ngx-dlss.so.* >/dev/null 2>&1 ||
+            { echo "::error::libnvidia-ngx-dlss.so must not be in the AppImage (the player downloads it)"; exit 1; }
           find "$A" -type f \( -perm /111 -o -name '*.so*' \) | while read -r f; do
             if readelf -Ws --wide "$f" 2>/dev/null | grep ' f_70' >/dev/null; then echo "::error::game code in $f"; exit 1; fi
           done
@@ -398,8 +285,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # The macOS .dmg, on a GitHub-hosted Apple Silicon runner (release.yml's copy runs it on the maintainer's Tart VM
-  # by hand; this one keeps the auto release complete). Its deps come from tools/build_deps_macos.sh: LGPL FFmpeg.
+  # The macOS .dmg, on a GitHub-hosted Apple Silicon runner. Its deps come from tools/build_deps_macos.sh: LGPL FFmpeg.
   macos:
     needs: [check, tests]
     if: needs.check.outputs.skip != 'true'
@@ -410,7 +296,7 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.sha }}
       - name: Packages
-        run: brew install ninja
+        run: brew install ninja meson
       - name: Deps cache
         id: deps
         uses: actions/cache/restore@v4
@@ -419,7 +305,7 @@ jobs:
             build/deps
             !build/deps/src
           key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build_deps_macos.sh') }}
-      - name: Deps (SDL3, LGPL FFmpeg, keystone, Python)
+      - name: Deps (SDL3, LGPL FFmpeg, libarchive)
         run: make deps
       - uses: actions/cache/save@v4
         if: steps.deps.outputs.cache-hit != 'true'
@@ -428,11 +314,6 @@ jobs:
             build/deps
             !build/deps/src
           key: ${{ steps.deps.outputs.cache-primary-key }}
-      - name: pip cache  # (keystone-engine has no macOS arm64 wheel: pip builds it)
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/pip
-          key: pip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
       - name: Generator helpers
         run: make gen-helper extract-helper
       - name: Compiler for the player's machine
@@ -443,7 +324,7 @@ jobs:
         run: |
           A="build/SkywardRecomp.app"
           bad=$(find "$A" -type d \( -name extracted -o -name 'generated*' -o -name exefs -o -name romfs \);
-                find "$A" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c'; find "$A" -name 'skywardgame*')
+                find "$A" -name '*.c' ! -path '*/zig/lib/*' ! -path '*/gamelib-src/gamelib_entry.c' ! -path '*/gamelib-src/simd_ffi.c' ! -path '*/gamelib-src/excl_ffi.c'; find "$A" -name 'skywardgame*')
           [ -z "$bad" ] || { echo "::error::must not ship: $bad"; exit 1; }
           find "$A" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) | while read -r f; do
             if nm "$f" 2>/dev/null | grep ' _\{0,1\}f_70' >/dev/null; then echo "::error::game code in $f"; exit 1; fi
@@ -458,9 +339,10 @@ jobs:
 
   publish:
     needs: [check, tests, windows, windows-arm64, linux, macos]
-    # (Windows ARM64 and the macOS .dmg are shipped when they build; both are new to the auto release, so a failure
-    # there warns instead of holding back the Windows x64 zip and the AppImages)
-    if: always() && needs.check.outputs.skip != 'true' && needs.windows.result == 'success' && needs.linux.result == 'success'
+    # (every platform or nothing: the release is offered to every installed version at once, and one without a file
+    # for its platform can't update. A job that no runner took: "Re-run failed jobs".)
+    # (a run started by hand with "publish" off stops here: nothing a player's update check could see)
+    if: (github.event_name != 'workflow_dispatch' || inputs.publish) && needs.check.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write  # (only here: the release)
@@ -486,13 +368,14 @@ jobs:
           [ "$(ls *-windows.zip | wc -l)" = 1 ] &&
             [ "$(ls *-linux-x86_64.AppImage | wc -l)" = 1 ] &&
             [ "$(ls *-linux-aarch64.AppImage | wc -l)" = 1 ] || { echo "::error::expected the Windows zip and both AppImages"; exit 1; }
-          ARM=; if ls *-windows-aarch64.zip >/dev/null 2>&1; then ARM=1; else echo "::warning::no Windows ARM64 zip (its job did not build): publishing without it"; fi
-          MAC=; if ls *.dmg >/dev/null 2>&1; then MAC=1; else echo "::warning::no macOS .dmg (its job did not build): publishing without it"; fi
-          sha256sum *.zip *.AppImage $( [ -n "$MAC" ] && echo *.dmg ) > SHA256SUMS
-          FILES=(*.zip *.AppImage SHA256SUMS); [ -n "$MAC" ] && FILES+=(*.dmg)
+          [ "$(ls *-windows-aarch64.zip | wc -l)" = 1 ] && [ "$(ls *.dmg | wc -l)" = 1 ] || { echo "::error::expected the Windows ARM64 zip and the .dmg"; exit 1; }
+          sha256sum *.zip *.AppImage *.dmg > SHA256SUMS
+          FILES=(*.zip *.AppImage *.dmg SHA256SUMS)
           cat SHA256SUMS
           # the notes: what was merged since the previous release (GitHub's own, from the pull requests), else the commits
-          if ! CHANGES=$(gh api -X POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$SHA" --jq .body); then
+          if [ -f "../docs/release-notes/$TAG.md" ]; then
+            CHANGES=$(cat "../docs/release-notes/$TAG.md")
+          elif ! CHANGES=$(gh api -X POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$SHA" --jq .body); then
             PREV=$(git describe --tags --abbrev=0 "$SHA^" 2>/dev/null || true)
             CHANGES=$(echo "## What's Changed"; git log --pretty='* %s' ${PREV:+"$PREV..$SHA"} | head -100)
           fi
@@ -500,11 +383,11 @@ jobs:
             echo "## Download"
             echo
             echo "* **Windows x64:** \`$(ls *-windows.zip)\`. Unzip it anywhere you can write to and run \`SkywardRecomp/skywardrecomp.exe\`."
-            [ -n "$ARM" ] && echo "* **Windows ARM64 (experimental):** \`$(ls *-windows-aarch64.zip)\`. Same setup; needs a native ARM64 Windows 11 PC."
+            echo "* **Windows ARM64 (experimental):** \`$(ls *-windows-aarch64.zip)\`. Same setup; needs a native ARM64 Windows 11 PC."
             echo "* **Linux x86_64 / aarch64 (experimental):** \`*-linux-<arch>.AppImage\`. \`chmod +x\` it and run it."
-            [ -n "$MAC" ] && echo "* **macOS (Apple Silicon, experimental):** \`$(ls *.dmg)\`. Open it and drag SkywardRecomp into Applications; it is not code-signed, so right-click -> Open the first time."
+            echo "* **macOS (Apple Silicon, experimental):** \`$(ls *.dmg)\`. Open it and drag SkywardRecomp into Applications; it is not code-signed, so right-click -> Open the first time."
             echo
-            echo "Needs a GPU with Vulkan 1.3 and, on x86-64, a CPU with AVX2 / FMA (Windows 10 / 11 x64; Linux: glibc 2.35 or newer)."
+            echo "Needs a GPU with Vulkan 1.3 and, on x86-64, a CPU with AVX2, or AVX1 with Settings > Game > CPU baseline (Windows 10 / 11 x64; Linux: glibc 2.35 or newer)."
             echo "You need your own legally obtained copy of *The Legend of Zelda: Skyward Sword HD* (Switch, v1.0.0 or v1.0.1)."
             echo "These downloads hold no game code or game files: the start screen builds the game code on your PC from"
             echo "your own files. Setup guide: docs/SETUP.md."

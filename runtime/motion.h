@@ -1,5 +1,5 @@
 // Motion controls (SKY-64, GitHub #26): a controller's gyro turned into sword swings, the way the mouse's flick works.
-// Pure math: no SDL, no game (tools/test_motion.py). The caller feeds degrees per second and applies the result as a
+// Pure math: no SDL, no game (tools/test_motion.c, run by tools/run_c_tests.sh). The caller feeds degrees per second and applies the result as a
 // short right-stick flick (runtime/hle/input.c), so the game's existing stick-driven slash takes it.
 #pragma once
 #include <math.h>

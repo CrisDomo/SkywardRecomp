@@ -30,6 +30,7 @@
 #include "../platform.h"
 #include "posix_log.h"
 
+#include "../crash_detect.h"
 void rt_crash_explain(char *out, size_t n, const char *log_path);  // runtime/crash_explain.c
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -308,18 +309,35 @@ static void log_to_file_without_terminal(void) {
     session_log_open(dir, g_log_path, sizeof g_log_path);
 }
 
+#if defined(__ANDROID__)
+// Android's app binary is compiled for its ABI baseline. A game-code ISA check remains for an x86_64 Android build.
+static void require_cpu(void) {}
 #if defined(__x86_64__)
-// The recompiled game code is built for x86-64-v3 (Makefile GENARCH: AVX2, FMA, BMI2): say so instead of crashing
-// with an illegal instruction on an older CPU.
+bool cpu_supports_v3(void) {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+}
+#else
+bool cpu_supports_v3(void) { return true; }
+#endif
+#elif defined(__x86_64__)
+// The app itself is built for generic x86-64 and only needs AVX. The recompiled game code's baseline is the
+// "game_isa" setting (v3 = AVX2+FMA+BMI2 default, v2 = AVX): main.c checks cpu_supports_v3 against it before boot,
+// so an AVX1 machine can still open the settings and pick v2 instead of being locked out at launch.
 static void require_cpu(void) {
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2")) return;
-    fprintf(stderr, "FATAL: SkywardRecomp needs a CPU with AVX2 (Intel Haswell / 2013 or newer, AMD Excavator / Zen or "
+    if (__builtin_cpu_supports("avx")) return;
+    fprintf(stderr, "FATAL: SkywardRecomp needs a CPU with AVX (Intel Sandy Bridge / 2011 or newer, AMD Bulldozer or "
                     "newer).\n");
     exit(1);
 }
+bool cpu_supports_v3(void) {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+}
 #else
 static void require_cpu(void) {}
+bool cpu_supports_v3(void) { return true; }
 #endif
 
 // "key=value" / "key\t: value" lines: the value of the first line starting with key (quotes and spaces trimmed)
@@ -412,10 +430,16 @@ static char **self_argv(void) {
 }
 
 void plat_exec(char *const argv[]) {
+    crash_detect_clean_exit();  // (the new process keeps its own journal)
+#ifdef __ANDROID__
+    (void)argv;  // SDLActivity owns the app process; Android cannot re-exec the extracted app binary.
+    return;
+#else
     if (argv) { execv(argv[0], argv); return; }
     char path[4096];
     char **av = self_argv();
     if (av && plat_exe_path(path, sizeof path)) execv(path, av);
+#endif
 }
 
 // ---- diagnostics
@@ -431,11 +455,13 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
 
 // Fatal error without a terminal: say so in a message box rather than vanishing (the details are in the log).
 // (what happened in plain words: runtime/crash_explain.c)
+const char *plat_log_path(void) { return g_log_path; }
 void plat_fatal_notice(void) {
     char text[1600];
     rt_crash_explain(text, sizeof text, g_log_path);
-    if (!g_log_path[0]) return;
     fflush(stderr);
+    if (crash_detect_say(text)) return;  // (the helper process shows it: runtime/crash_helper.c)
+    if (!g_log_path[0]) return;
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SkywardRecomp", text, NULL);
 }
 
@@ -462,6 +488,10 @@ bool plat_module_name(uint64_t pc, char *out, size_t n) {
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c
 
 void plat_print_backtrace(void) {
+#ifdef __ANDROID__
+    // Keep the fatal path usable on Android API levels without Bionic backtrace().
+    fputs("  [native backtrace unavailable on this Android API]\n", stderr);
+#else
     void *bt[64];
     int n = backtrace(bt, 64);
     Dl_info self = {0};
@@ -480,6 +510,7 @@ void plat_print_backtrace(void) {
         else if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx (%s)\n", i, (unsigned long long)pc, s, (unsigned long long)off, mod);
         else fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, mod, (unsigned long long)moff);
     }
+#endif
 }
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
@@ -520,9 +551,25 @@ void plat_crash_handler_install(void) {
 #include <sys/wait.h>
 extern char **environ;
 
+#ifdef __ANDROID__
+PlatProc plat_spawn_in(const char *cwd, const char *const argv[], const char *log_path, bool append_log) {
+    (void)cwd, (void)argv, (void)log_path, (void)append_log;
+    return 0;
+}
+PlatProc plat_spawn_stdin(const char *const argv[], const char *log_path, bool append_log, const char *stdin_path) {
+    (void)argv, (void)log_path, (void)append_log, (void)stdin_path;
+    return 0;
+}
 PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log) {
+    return plat_spawn_in(NULL, argv, log_path, append_log);
+}
+void plat_proc_kill(PlatProc p) { (void)p; }
+int plat_proc_wait(PlatProc p, bool block) { (void)p, (void)block; return 255; }
+#else
+PlatProc plat_spawn_in(const char *cwd, const char *const argv[], const char *log_path, bool append_log) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
+    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
     posix_spawn_file_actions_addopen(&fa, 1, log_path ? log_path : "/dev/null",
                                      O_WRONLY | O_CREAT | (append_log ? O_APPEND : O_TRUNC), 0644);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
@@ -537,6 +584,28 @@ PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_
     return rc ? 0 : (PlatProc)pid;
 }
 
+PlatProc plat_spawn_stdin(const char *const argv[], const char *log_path, bool append_log, const char *stdin_path) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, stdin_path, O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, log_path ? log_path : "/dev/null",
+                                     O_WRONLY | O_CREAT | (append_log ? O_APPEND : O_TRUNC), 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    pid_t pid;
+    int rc = posix_spawn(&pid, argv[0], &fa, &at, (char *const *)argv, environ);
+    posix_spawnattr_destroy(&at);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc ? 0 : (PlatProc)pid;
+}
+
+PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log) {
+    return plat_spawn_in(NULL, argv, log_path, append_log);
+}
+
 void plat_proc_kill(PlatProc p) {
     kill(-(pid_t)p, SIGKILL);
     waitpid((pid_t)p, NULL, 0);
@@ -549,6 +618,8 @@ int plat_proc_wait(PlatProc p, bool block) {
     if (r < 0) return 255;
     return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? PLAT_PROC_SIGNALED + WTERMSIG(st) : 255;
 }
+
+#endif
 
 static int rm_entry(const char *path, const struct stat *sb, int flag, struct FTW *ftw) {
     (void)sb, (void)flag, (void)ftw;
@@ -585,4 +656,4 @@ bool plat_onedrive_synced(const char *dir) { (void)dir; return false; }
 
 // End the process at once, skipping the library teardown: as on Windows, the GPU driver's threads crashed in exit()
 // while the game's threads still submitted work.
-void plat_terminate(void) { _exit(0); }
+void plat_terminate(void) { crash_detect_clean_exit(); _exit(0); }

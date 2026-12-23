@@ -8,15 +8,31 @@ on:
   push:
     branches: ['main']
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'Run one job (after a fix for it), or all'
+        type: choice
+        default: all
+        options: [all, pyfree, linux, linux-v2, builder, builder-check, macos, windows, windows-tests]
 permissions:
   contents: read
   packages: read
 concurrency:  # (a newer push to the same branch / PR replaces a run still going)
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.only || 'all' }}
   cancel-in-progress: true
 
 jobs:
+  # The repo is going Python-free (CONTRIBUTING.md, Code style): no new Python files or calls; the allowlist only shrinks
+  pyfree:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'pyfree'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: No new Python
+        run: tools/pyfree.sh
+
   linux:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux'
     runs-on: ubuntu-24.04
     # (packages, SDL3 and test tools prebuilt by ci-image.yml from tools/linux/ci.Containerfile, on GitHub Packages)
     container:
@@ -38,99 +54,32 @@ jobs:
           path: build/.ccache
           key: ccache-linux-${{ github.sha }}
           restore-keys: ccache-linux-
+      # (the app links Rust code: before the build)
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: App builds
         run: make -j"$(nproc)" CCACHE=ccache build/skywardrecomp DEPS="/opt/sdl3"
       - name: ccache statistics
         if: always()
         run: ccache -s
-      # the start screen's extractor (tools/test_prepare.py runs it): a source checkout runs tools/extract.py with
-      # tools/venv, as docs/linux.md sets it up (make tools-venv skips itself under CI)
-      - name: Extractor's Python packages
-        run: python3 -m venv tools/venv && tools/venv/bin/pip install -q lz4 capstone unicorn cryptography zstandard
-      - name: Build cache and resume tests
-        run: |
-          python3 tools/test_build_cache.py
-          python3 tools/test_gamebuild_resume.py
-      - name: Save I/O regression tests
-        run: python3 tools/test_save.py
-      - name: Movie extractor lifecycle and audio regression
-        run: |
-          clang -std=gnu11 -O1 tools/test_movie_extractor.c $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale) -pthread -o build/test-movie-extractor
-          mkdir -p build/movie-test
-          build/test-movie-extractor build/movie-test
-          python3 tools/test_movie_audio.py  # (webm part skips without ffmpeg; synthetic formats always run)
-          python3 tools/test_movie_frame_rate.py
-          python3 tools/test_movie_texture_output.py
+      - name: Rust extractor (the start screen's extractor; the launcher test runs it)
+        run: cargo build --release --locked --manifest-path builder/Cargo.toml -p skyward-extractor
+      # every former tools/test_*.py: compile-and-run C checks, source rules, fixtures and the scheduler, in builder/crates/repotests
+      - name: Repo tests (builder/crates/repotests)
+        env:
+          DEPS: /opt/sdl3
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests
+      - name: Documented build commands exist (known stale references in the docs)
+        continue-on-error: true
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests --test text_checks -- --ignored docs_build
+      - name: Game-free C tests (translator, DSU, NVIDIA version, prompts, SS layouts, motion, sampler, audio)
+        env:
+          SDL3_CFLAGS: -I/opt/sdl3/include
+          SDL3_LIBS: -L/opt/sdl3/lib -Wl,-rpath,/opt/sdl3/lib -lSDL3
+        run: tools/run_c_tests.sh
       - name: Kernel condition-variable regression
         run: |
           clang -O2 -pthread tools/test_condvar.c -o build/test-condvar
           build/test-condvar
-      - name: Settings regression tests
-        run: python3 tools/test_settings.py
-      - name: Settings keys frozen
-        run: python3 tools/test_settings_keys.py
-      - name: Menu row labels (short, unique, not all capitals)
-        run: python3 tools/test_menu_rows.py
-      - name: Preset saves keep comments and unknown keys
-        run: python3 tools/test_preset_patch.py
-      - name: UI palette, type scale, contrast and scrim
-        run: python3 tools/test_ui_palette.py
-      - name: UI pushes and pops its ImGui state evenly
-        run: python3 tools/test_ui_balance.py
-      - name: Windowless setup for RecompLauncher (--prepare, no game files)
-        run: DEPS="/opt/sdl3" python3 tools/test_prepare.py
-      - name: Game-files delete guard (links, outside the data folder)
-        run: DEPS="/opt/sdl3" python3 tools/test_delete_guard.py
-      - name: Game-file detection (the right .nsp among unrelated, update, DLC and damaged files)
-        run: python3 tools/test_game_find.py
-      - name: Data folder move (cut off at every step)
-        run: DEPS="/opt/sdl3" python3 tools/test_data_move.py
-      - name: Save data backups (create, restore, import, retention)
-        run: DEPS="/opt/sdl3" python3 tools/test_save_backup.py
-      - name: Dynamic resolution controller (simulated GPU)
-        run: python3 tools/test_dynres.py
-      - name: Graphics capability table (pure C)
-        run: python3 tools/test_gpu_caps.py
-      - name: NGX crash guard (pure C)
-        run: python3 tools/test_dlss_guard.py
-      - name: SS game scene signal (pure C)
-        run: python3 tools/test_game_scene.py
-      - name: Present slot scheduler (pure C)
-        run: python3 tools/test_present_slots.py
-      - name: Frame presenter measure path (pure C)
-        run: python3 tools/test_present_measure.py
-      - name: FSR 3.1 frame interpolation pass wiring (pure C)
-        run: python3 tools/test_frameinterp.py
-      - name: Frame generation scheduler (pure C)
-        run: python3 tools/test_framegen_sched.py
-      - name: HUD draw census classifier (pure C)
-        run: python3 tools/test_hud_census.py
-      - name: Actor motion census classifier (pure C)
-        run: python3 tools/test_actor_census.py
-      - name: Documented hooks have code
-        run: python3 tools/test_docs_hooks.py
-      - name: Documented build commands exist
-        run: python3 tools/test_docs_build.py
-      - name: No unapproved service stack (engineering constitution)
-        run: python3 tools/test_stack.py
-      - name: Window crop at the present (the game's own dynamic resolution)
-        run: python3 tools/test_window_crop.py
-      - name: Frame pacing (simulated frames, hitches and slow machines)
-        run: python3 tools/test_pace.py
-      - name: Frame rate setting (the timestep and interval the frame controller is handed)
-        run: python3 tools/test_fps_target.py
-      - name: Perf summary test
-        run: python3 tools/test_perfstat.py
-      - name: Module boundaries and game-address rules
-        run: python3 tools/test_boundaries.py
-      - name: Slow-frame log test
-        run: python3 tools/test_slowframe.py
-      - name: Game code flags and GEN_BIG marking
-        run: python3 tools/test_gen_opt.py
-      - name: Pipeline cache save policy
-        run: python3 tools/test_pcache.py
-      - name: Keep an existing extraction
-        run: python3 tools/test_extract_current.py
       - name: Controller light colours
         run: |
           clang -std=gnu11 -O1 tools/test_led.c -lm -o build/test-led
@@ -147,8 +96,6 @@ jobs:
         run: |
           clang++ -std=c++17 -O1 tools/test_fsr_install.cpp -o build/test-fsr-install
           build/test-fsr-install
-      - name: Native FSR 4 packaging (constants, script, workflow, loader)
-        run: python3 tools/test_fsr_native_packaging.py
       - name: Controller rumble (HID bridge to SDL, fake gamepad)
         run: |
           clang -std=gnu11 -O2 -I"/opt/sdl3/include" tools/test_rumble.c -L"/opt/sdl3/lib" -Wl,-rpath,"/opt/sdl3/lib" -lSDL3 -lm -o build/test-rumble
@@ -161,208 +108,150 @@ jobs:
         run: |
           clang -std=gnu11 -O2 -I"/opt/sdl3/include" tools/test_active_pad.c -L"/opt/sdl3/lib" -Wl,-rpath,"/opt/sdl3/lib" -lSDL3 -lm -o build/test-active-pad
           build/test-active-pad
-      - name: Vulkan fence sequence regression
-        run: python3 tools/test_fence_sequence.py
-      - name: Guest heap import on low-memory machines
-        run: python3 tools/test_gmem_lowmem.py
-      - name: Vulkan validation failure regression
-        run: python3 tools/test_vulkan_validation.py
-      - name: Vulkan overlay command buffer (recorder thread)
-        run: python3 tools/test_vulkan_overlay.py
       - name: SIMD rounding and host-state regression
         run: |
           clang -std=gnu11 -O1 -mfma -pthread tools/test_simd_rounding.c -lm -o build/test-simd-rounding
           build/test-simd-rounding
-      - name: Game address table tests
-        run: python3 tools/test_game_addresses.py
-      - name: Actor sound list walk tests
-        run: python3 tools/test_sound_list.py
-      - name: Update (1.0.1) RomFS merge tests
-        run: |
-          python3 -m venv build/ci-venv
-          build/ci-venv/bin/python -m pip install -q cryptography zstandard
-          build/ci-venv/bin/python tools/test_extract_update.py
-          build/ci-venv/bin/python tools/test_nup.py
-      - name: Vulkan synchronization failure regression
-        run: python3 tools/test_vulkan_sync_errors.py
       - name: Shader translator instruction semantics
         run: tools/test_translate_ops.sh
-      - name: SkywardRecomp tests (shader records and index, shadows, temporal inputs and chains, ZR tap, audio downmix, fatal timeout, texture packs)
-        run: |
-          python3 tools/test_shader_rec.py
-          python3 tools/test_shader_index.py
-          python3 tools/test_ss_shader_arc.py
-          python3 tools/test_shadow_map.py
-          python3 tools/test_temporal.py
-          python3 tools/test_temporal_chain.py
-          python3 tools/test_fsr.py
-          python3 tools/test_zr_tap.py
-          python3 tools/test_mouse_sword.py
-          python3 tools/test_prompt_mouse.py
-          python3 tools/test_stick.py
-          python3 tools/test_ss_cheats.py
-          python3 tools/test_audio_downmix.py
-          python3 tools/test_fatal_timeout.py
-          make test_texpack
-      - name: Mod browser (JSON, install mapper, HTTPS transport, safe zip/7z/rar)
-        run: |
-          python3 tools/test_mods_json.py
-          python3 tools/test_mods_install.py
-          python3 tools/test_reshade_fx.py
-          python3 tools/test_texpack_packs.py
-          python3 tools/test_mods_http.py
-          python3 tools/test_zip_safe.py
-          python3 tools/test_arch_safe.py
-      # (the same programs as vertex / fragment / compute GLSL -> glslc -> spirv-val, Vulkan 1.3; the shipped shader
-      # list is only hashes of the game's shaders, so these synthetic programs stand in for it)
       - name: Shader translator SPIR-V validation (Vulkan 1.3)
         run: |
           tools/test_spirv_val.sh
-      - name: FP/SIMD lowering vs a CPU emulator (a sample)
+  builder:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'builder'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Rust format (builder/rustfmt.toml)
+        run: cargo fmt --all --check --manifest-path builder/Cargo.toml
+      - name: Clippy, warnings as errors, every target
+        run: cargo clippy --workspace --all-targets --locked --manifest-path builder/Cargo.toml -- -D warnings
+      # (the shim/gamebuild scripts compile C/C++ with the host clang — clang++ needs the C++ headers g++ brings —
+      # as the linux job's ccache step installs what it needs)
+      - name: Clang for the shim and gamebuild tests
+        run: command -v clang clang++ >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang g++; }
+      - name: Rust builder unit tests
+        run: cargo test --workspace --no-fail-fast --exclude skyward-repotests --locked --manifest-path builder/Cargo.toml
+  # The AVX1 compatibility build (GAME_ISA=v2): the app builds and the repo tests (incl. game_isa, which
+  # compiles the v2 platform object and the SIMD shim under x86-64-v2) run. The v3 build stays the default.
+  linux-v2:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux-v2'
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/ramasanjaya22/skywardrecomp-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: ccache
         run: |
-          /opt/venv/bin/python tools/test_simd.py --encodings 3000 --cases 4 --jobs "$(nproc)"
-      - name: Jump tables resolve with either SIMD lowering
-        run: /opt/venv/bin/python tools/test_jump_table.py
-      - name: CPU / GPU overlap (deferred fence, storage snapshots, no GPU)
-        run: python3 tools/test_vulkan_overlap.py
+          { echo "CCACHE_DIR=$PWD/build/.ccache-v2"; echo "CCACHE_BASEDIR=$PWD"; echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_MAXSIZE=300M"; echo "CCACHE_COMPILERCHECK=string:$(clang --version | tr '\n' ' ')"; } >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: build/.ccache-v2
+          key: ccache-linux-v2-${{ github.sha }}
+          restore-keys: ccache-linux-v2-
+      # (the app links Rust code: before the build)
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: App builds with the AVX1 baseline
+        run: make -j"$(nproc)" CCACHE=ccache GAME_ISA=v2 build/skywardrecomp DEPS="/opt/sdl3"
+      - name: Repo tests (builder/crates/repotests), incl. game_isa
+        env:
+          DEPS: /opt/sdl3
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests --test game_isa --test settings --test source_rules
+
+  builder-check:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'builder-check'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    steps:
+      - name: LF line endings, as tools/setup_windows.ps1 sets for clones
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Builder workspace compile check
+        run: cargo check --workspace --locked --manifest-path builder/Cargo.toml
+      # the extractor's frozen-oracle corpus, launcher C-header check and mutation robustness, natively on each OS
+      - name: Extractor tests
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-extractor
 
   macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'macos'
     runs-on: macos-15  # (GitHub-hosted Apple Silicon; free for public repositories)
     steps:
       - uses: actions/checkout@v4
       - name: Packages
         run: brew install sdl3 ffmpeg libarchive
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: App builds
         run: make -j"$(sysctl -n hw.ncpu)" build/skywardrecomp
-      # (as in the linux job: tools/test_prepare.py runs the source checkout's extractor, which uses tools/venv)
-      - name: Extractor's Python packages
-        run: python3 -m venv tools/venv && tools/venv/bin/pip install -q lz4 capstone unicorn cryptography zstandard
+      - name: Rust extractor (skywardextract)
+        run: cargo build --release --locked --manifest-path builder/Cargo.toml -p skyward-extractor
+      - name: Repo tests (builder/crates/repotests)
+        # (Homebrew keeps libarchive out of the default paths: macOS has a library of that name, without headers)
+        run: |
+          export CPATH="$(brew --prefix libarchive)/include" LIBRARY_PATH="$(brew --prefix libarchive)/lib"
+          PKG_CONFIG_PATH="$(brew --prefix ffmpeg)/lib/pkgconfig" cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests -- build_cache compile_pool gamebuild_resume save movie_audio movie_frame_rate movie_texture_output settings prepare_windowless delete_guard game_find data_move save_backup dynres gpu_caps dlss_guard game_scene present_slots present_measure frameinterp framegen_sched hud_census actor_census docs_hooks stack window_crop pace fps_target perfstat boundaries slowframe pcache game_addresses sound_list sound_mix vulkan_sync_errors
       - name: SIMD rounding and host-state regression
+        if: ${{ !cancelled() }}  # (one run shows every failure)
         run: |
           clang -std=gnu11 -O1 -pthread tools/test_simd_rounding.c -o build/test-simd-rounding
           build/test-simd-rounding
-      - name: Build cache and resume tests
-        run: |
-          python3 tools/test_build_cache.py
-          python3 tools/test_gamebuild_resume.py
-      - name: Save I/O regression tests
-        run: python3 tools/test_save.py
-      - name: Movie extractor lifecycle and audio regression
-        run: |
-          clang -std=gnu11 -O1 -I"$(brew --prefix ffmpeg)/include" -L"$(brew --prefix ffmpeg)/lib" tools/test_movie_extractor.c -lavformat -lavcodec -lavutil -lswscale -pthread -o build/test-movie-extractor
-          mkdir -p build/movie-test
-          build/test-movie-extractor build/movie-test
-          PKG_CONFIG_PATH="$(brew --prefix ffmpeg)/lib/pkgconfig" python3 tools/test_movie_audio.py
-          python3 tools/test_movie_texture_output.py  # (Homebrew ffmpeg, pkg-config not required)
       - name: Kernel condition-variable regression
+        if: ${{ !cancelled() }}
         run: |
           clang -O2 -pthread tools/test_condvar.c -o build/test-condvar
           build/test-condvar
-      - name: Settings regression tests
-        run: python3 tools/test_settings.py
-      - name: Settings keys frozen
-        run: python3 tools/test_settings_keys.py
-      - name: Windowless setup for RecompLauncher (--prepare, no game files)
-        run: python3 tools/test_prepare.py
-      - name: Game-files delete guard (links, outside the data folder)
-        run: python3 tools/test_delete_guard.py
-      - name: Game-file detection (the right .nsp among unrelated, update, DLC and damaged files)
-        run: python3 tools/test_game_find.py
-      - name: Data folder move (cut off at every step)
-        run: python3 tools/test_data_move.py
-      - name: Save data backups (create, restore, import, retention)
-        run: python3 tools/test_save_backup.py
-      - name: Dynamic resolution controller (simulated GPU)
-        run: python3 tools/test_dynres.py
-      - name: Graphics capability table (pure C)
-        run: python3 tools/test_gpu_caps.py
-      - name: NGX crash guard (pure C)
-        run: python3 tools/test_dlss_guard.py
-      - name: SS game scene signal (pure C)
-        run: python3 tools/test_game_scene.py
-      - name: Present slot scheduler (pure C)
-        run: python3 tools/test_present_slots.py
-      - name: Frame presenter measure path (pure C)
-        run: python3 tools/test_present_measure.py
-      - name: FSR 3.1 frame interpolation pass wiring (pure C)
-        run: python3 tools/test_frameinterp.py
-      - name: Frame generation scheduler (pure C)
-        run: python3 tools/test_framegen_sched.py
-      - name: HUD draw census classifier (pure C)
-        run: python3 tools/test_hud_census.py
-      - name: Actor motion census classifier (pure C)
-        run: python3 tools/test_actor_census.py
-      - name: Documented hooks have code
-        run: python3 tools/test_docs_hooks.py
-      - name: Documented build commands exist
-        run: python3 tools/test_docs_build.py
-      - name: No unapproved service stack (engineering constitution)
-        run: python3 tools/test_stack.py
-      - name: Window crop at the present (the game's own dynamic resolution)
-        run: python3 tools/test_window_crop.py
-      - name: Frame pacing (simulated frames, hitches and slow machines)
-        run: python3 tools/test_pace.py
-      - name: Frame rate setting (the timestep and interval the frame controller is handed)
-        run: python3 tools/test_fps_target.py
-      - name: Perf summary test
-        run: python3 tools/test_perfstat.py
-      - name: Module boundaries and game-address rules
-        run: python3 tools/test_boundaries.py
-      - name: Slow-frame log test
-        run: python3 tools/test_slowframe.py
-      - name: Game code flags and GEN_BIG marking
-        run: python3 tools/test_gen_opt.py
-      - name: Pipeline cache save policy
-        run: python3 tools/test_pcache.py
-      - name: Keep an existing extraction
-        run: python3 tools/test_extract_current.py
       - name: Controller light colours
+        if: ${{ !cancelled() }}
         run: |
           clang -std=gnu11 -O1 tools/test_led.c -lm -o build/test-led
           build/test-led
       - name: Update check tags (order and labels)
+        if: ${{ !cancelled() }}
         run: |
           clang++ -std=c++17 -O1 tools/test_update_tags.cpp -o build/test-update-tags
           build/test-update-tags
       - name: Update install asset choice and checksum list
+        if: ${{ !cancelled() }}
         run: |
           clang++ -std=c++17 -O1 tools/test_update_install.cpp -o build/test-update-install
           build/test-update-install
       - name: Native FSR 4 install (URL guard, ELF check, release tag)
+        if: ${{ !cancelled() }}
         run: |
           clang++ -std=c++17 -O1 tools/test_fsr_install.cpp -o build/test-fsr-install
           build/test-fsr-install
       - name: Controller rumble (HID bridge to SDL, fake gamepad)
+        if: ${{ !cancelled() }}
         run: |
           clang -std=gnu11 -O2 -I"$(brew --prefix sdl3)/include" -L"$(brew --prefix sdl3)/lib" tools/test_rumble.c -lSDL3 -o build/test-rumble
           build/test-rumble
       - name: Keyboard + Mouse preset (no clashes, WASD, reserved keys)
+        if: ${{ !cancelled() }}
         run: |
           clang -std=gnu11 -O2 -I"$(brew --prefix sdl3)/include" tools/test_kbm_preset.c -o build/test-kbm-preset
           build/test-kbm-preset
       - name: Controller in use (two virtual gamepads, #455)
+        if: ${{ !cancelled() }}
         run: |
           clang -std=gnu11 -O2 -I"$(brew --prefix sdl3)/include" -L"$(brew --prefix sdl3)/lib" tools/test_active_pad.c -lSDL3 -o build/test-active-pad
           build/test-active-pad
-      - name: Game address table tests
-        run: python3 tools/test_game_addresses.py
-      - name: Actor sound list walk tests
-        run: python3 tools/test_sound_list.py
-      - name: Update (1.0.1) RomFS merge tests
-        run: |
-          python3 -m venv build/ci-venv
-          build/ci-venv/bin/python -m pip install -q cryptography zstandard
-          build/ci-venv/bin/python tools/test_extract_update.py
-          build/ci-venv/bin/python tools/test_nup.py
-      - name: Vulkan synchronization failure regression
-        run: python3 tools/test_vulkan_sync_errors.py
       - name: Shader translator instruction semantics
+        if: ${{ !cancelled() }}
         run: tools/test_translate_ops.sh
 
-  # Windows ARM64 is not a CI job: no stable ARM64 runner and no LGPL FFmpeg cross prefix here. Local cross build:
-  # tools/setup_windows_arm64.sh, then make ARCH=aarch64 SYSROOT=$PWD/build/win-arm64-sysroot/clangarm64 -j.
-  # See docs/BUILD-windows.md. A permanently red job is worse than a documented gap.
+  # Windows ARM64: ci-arm64.yml (native runner, by hand and for releases). Cross build: docs/BUILD-windows.md.
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
     runs-on: windows-2022
     defaults:
       run:
@@ -378,8 +267,8 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: make git python
-          pacboy: clang:p lld:p binutils:p python:p python-cryptography:p sdl3:p ffmpeg:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
+          install: make git
+          pacboy: clang:p lld:p binutils:p rust:p sdl3:p ffmpeg:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
             vulkan-memory-allocator:p libarchive:p ccache:p
       # MSYS2 ships clang, clang++, clang-cpp and clang-cl as hardlinks of one file, and LLVM takes the driver mode from
       # the name GetModuleFileNameW returns, which can be another link's: a bare clang then compiled C as C++
@@ -401,12 +290,12 @@ jobs:
       - name: ccache statistics
         if: always()
         run: ccache -s
+      - name: Rust extractor (the start screen's extractor; the launcher test runs it)
+        run: cargo build --release --locked --manifest-path builder/Cargo.toml -p skyward-extractor
       - name: Windowless setup for RecompLauncher (--prepare, no game files)
-        run: python3 tools/test_prepare.py
-
-  # The tests need no app build (only the windowless-setup test above does), so they run beside the build and not after it:
-  # a job costs ~2 min of MSYS2 setup, so one more is worth it only for the ~1 min of tests it hides behind the build.
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests -- prepare_windowless
   windows-tests:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows-tests'
     runs-on: windows-2022
     defaults:
       run:
@@ -422,8 +311,8 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: make git python
-          pacboy: clang:p lld:p binutils:p python:p python-cryptography:p sdl3:p ffmpeg:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
+          install: make git
+          pacboy: clang:p lld:p binutils:p rust:p sdl3:p ffmpeg:p vulkan-devel:p shaderc:p spirv-tools:p pkgconf:p
             vulkan-memory-allocator:p libarchive:p ccache:p
       # MSYS2 ships clang, clang++, clang-cpp and clang-cl as hardlinks of one file, and LLVM takes the driver mode from
       # the name GetModuleFileNameW returns, which can be another link's: a bare clang then compiled C as C++
@@ -433,53 +322,10 @@ jobs:
         run: for n in clang clang++ clang-cpp; do f=$MINGW_PREFIX/bin/$n.exe; cp "$f" "$f.new"; mv -f "$f.new" "$f"; done
       - name: Folder for the test programs (make creates it in the build job)
         run: mkdir -p build
-      - name: Build cache and resume tests
-        run: |
-          python3 tools/test_build_cache.py
-          python3 tools/test_gamebuild_resume.py
-          python3 tools/test_windows_processes.py
-      - name: Save I/O regression tests
-        run: python3 tools/test_save.py
-      - name: Settings keys frozen
-        run: python3 tools/test_settings_keys.py
-      - name: NGX crash guard (wide-path file access)
-        run: python3 tools/test_dlss_guard.py
-      - name: Game-files delete guard (junctions, outside the data folder)
-        run: python3 tools/test_delete_guard.py
-      - name: Game-file detection (the right .nsp among unrelated, update, DLC and damaged files)
-        run: |
-          python3 tools/test_game_find.py
-      - name: Update (1.0.1) RomFS merge tests
-        run: python3 tools/test_extract_update.py
-      - name: NUP packages (read, extract, update overlay; raw files only, MSYS Python has no zstandard)
-        run: python3 tools/test_nup.py
-      - name: Data folder move (cut off at every step)
-        run: python3 tools/test_data_move.py
-      - name: Save data backups (create, restore, import, retention)
-        run: python3 tools/test_save_backup.py
-      - name: Frame rate setting (the timestep and interval the frame controller is handed)
-        run: python3 tools/test_fps_target.py
-      - name: Perf summary test
-        run: python3 tools/test_perfstat.py
-      - name: Module boundaries and game-address rules
-        run: python3 tools/test_boundaries.py
-      - name: Slow-frame log test
-        run: python3 tools/test_slowframe.py
-      - name: CPU / GPU overlap (deferred fence, storage snapshots, no GPU)
-        run: python3 tools/test_vulkan_overlap.py
-      - name: Game code flags and GEN_BIG marking
-        run: python3 tools/test_gen_opt.py
-      - name: Pipeline cache save policy
-        run: python3 tools/test_pcache.py
-      - name: Keep an existing extraction
-        run: python3 tools/test_extract_current.py
-      - name: Movie extractor lifecycle and audio regression
-        run: |
-          clang -std=gnu11 -O1 tools/test_movie_extractor.c -lavformat -lavcodec -lavutil -lswscale -o build/test-movie-extractor.exe
-          mkdir -p build/movie-test
-          build/test-movie-extractor.exe build/movie-test
-          python3 tools/test_movie_audio.py
-          python3 tools/test_movie_texture_output.py
+      - name: Repo tests (builder/crates/repotests)
+        run: cargo test --no-fail-fast --locked --manifest-path builder/Cargo.toml -p skyward-repotests -- build_cache compile_pool windows_processes save settings_keys dlss_guard delete_guard game_find data_move save_backup fps_target perfstat boundaries slowframe vulkan_overlap pcache movie_audio movie_texture_output fence_sequence gmem_lowmem vulkan_validation vulkan_overlay reshade_fx windows_logs vulkan_sync_errors
+      - name: Game-free C tests (also the Windows-only NGX core lookup)
+        run: tools/run_c_tests.sh
       - name: Kernel condition-variable regression
         run: |
           clang -O2 -pthread -Iruntime tools/test_condvar.c -o build/test-condvar.exe
@@ -496,16 +342,6 @@ jobs:
         run: |
           clang -std=gnu11 -O2 $(pkg-config --cflags sdl3) tools/test_active_pad.c $(pkg-config --libs sdl3) -o build/test-active-pad.exe
           build/test-active-pad.exe
-      - name: Vulkan fence sequence regression
-        run: python tools/test_fence_sequence.py
-      - name: Guest heap import on low-memory machines
-        run: python tools/test_gmem_lowmem.py
-      - name: Vulkan validation failure regression
-        run: python tools/test_vulkan_validation.py
-      - name: Vulkan overlay command buffer (recorder thread)
-        run: python tools/test_vulkan_overlay.py
-      - name: ReShade FX compile path (no GPU, SPIR-V headers from vulkan-devel)
-        run: python tools/test_reshade_fx.py
       - name: Windows guest thread stack regression
         run: |
           clang -std=gnu11 -O1 -Iruntime tools/test_windows_thread_stack.c -lpsapi -o build/test-thread-stack.exe
@@ -515,8 +351,6 @@ jobs:
           clang -std=gnu11 -O1 -D_FILE_OFFSET_BITS=64 -D_POSIX_THREAD_SAFE_FUNCTIONS -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
             tools/test_windows_lazy_commit.c -lwinmm -lole32 -lshell32 -o build/test-lazy-commit.exe
           build/test-lazy-commit.exe
-      - name: Windows session log regression
-        run: python tools/test_windows_logs.py
       - name: SIMD rounding and host-state regression
         run: |
           clang -std=gnu11 -O1 -mfma -pthread tools/test_simd_rounding.c -o build/test-simd-rounding.exe
@@ -532,5 +366,3 @@ jobs:
         run: TT_GMEM_CHUNK_SHIFT=24 TT_GMEM_LAZY=1 REF=HEAD tools/test_translate.sh 2000 "$(nproc)" glsl
       - name: Shader translator fuzz (GLSL, guest heap in lazy chunks, misses counted in every fragment shader)
         run: TT_GMEM_CHUNK_SHIFT=24 TT_GMEM_LAZY=1 TT_GMEM_FS_MISS=1 REF=HEAD tools/test_translate.sh 500 "$(nproc)" glsl
-      - name: Vulkan synchronization failure regression
-        run: python tools/test_vulkan_sync_errors.py

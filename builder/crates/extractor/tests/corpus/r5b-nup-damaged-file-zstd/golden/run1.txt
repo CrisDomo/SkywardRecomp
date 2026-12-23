@@ -1,0 +1,14 @@
+exit 1
+stdout Base game: damaged.nup (NUP)
+stdout   ExeFS 1.0.0: main, sdk, rtld match
+stdout Writing the RomFS: 4 files, 10125 bytes
+shape dir extracted
+shape dir extracted/exefs
+shape file extracted/exefs/main
+shape file extracted/exefs/main.npdm
+shape file extracted/exefs/rtld
+shape file extracted/exefs/sdk
+shape dir extracted/romfs
+shape dir extracted/romfs/region_common
+shape file extracted/romfs/region_common/a.bin
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json

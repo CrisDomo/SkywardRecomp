@@ -9,171 +9,92 @@ app with a Vulkan renderer (Metal on macOS). Derived from [LAS Recomp](https://g
 <a href="https://github.com/sponsors/Ramasanjaya22"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white&style=for-the-badge" height="32"></a>
 <a href="https://recompedia.com"><img alt="Listed on Recompedia" src="https://img.shields.io/badge/Listed_on-Recompedia-1F6FEB?style=for-the-badge" height="32"></a>
 
-> **Unofficial fan project, not affiliated with or endorsed by Nintendo.** "The Legend of Zelda" and "Skyward Sword"
-> are trademarks of Nintendo. This repository contains **no** game code, assets, fonts, keys or game files.
-> You must supply your own legally obtained copy of the game; the build generates C code locally from your files,
-> and that output (`generated/`, `extracted/`, `input/`) is git-ignored and must never be shared.
-
-## Highlights
-
-- **Henriko Magnifico's 4K texture pack** is supported: install the zip you downloaded from the **Textures** page and the
-  game's textures are replaced with the 4K ones (Vulkan renderer; see Texture packs below).
-- His **ReShade presets** run on the game picture, and **NVIDIA DLSS / DLAA** and **AMD FSR 3.1 / 4** are built in.
-- **Keyboard + mouse**, a **mods manager** (including Linkle of the Sky), 21:9 ultrawide and 30 to 120 fps.
-
-## How to play
-
-You need your own *Skyward Sword HD* **1.0.0 base game** (`01002DA013484000`, `v0`, no update): its `.nsp` or `.xci`
-with your Switch's `prod.keys`, a decrypted `.dnsp` or `.dxci` or a [`.nup`](https://github.com/a55uka/nup) (no keys needed),
-or a folder with its `exefs` and `romfs`.
-
-- **RecompLauncher:** install SkywardRecomp there and pick your copy (and `prod.keys` for a `.nsp`/`.xci`). It builds the
-  game code once and keeps it up to date; its setup is in [`recomplauncher.json`](recomplauncher.json).
-- **By hand:** download the Windows zip from [Releases](https://github.com/Ramasanjaya22/SkywardRecomp/releases),
-  unzip it somewhere you can write to, run `skywardrecomp.exe` and choose your copy (and `prod.keys` for a `.nsp`/`.xci`)
-  on the start screen.
-- **Scripts:** `skywardrecomp --prepare --game=<folder or .nsp/.xci/.nup/.dnsp/.dxci> --keys=<prod.keys>` sets it up without a window
-  (`progress <0..1> <step>` lines on stdout), then `skywardrecomp --play` starts the game.
-
-## Demo
+> **Unofficial fan project, not affiliated with or endorsed by Nintendo.** This repository and its downloads contain **no**
+> game code, assets or keys. You need your own legally obtained copy of the game; the app builds the game code on your PC.
 
 [![Watch the demo on YouTube](docs/media/thumbnail.jpg)](https://youtu.be/9IO_0E08EZA)
 
-▶ [Watch the 1-minute demo on YouTube](https://youtu.be/9IO_0E08EZA)
+## Features
 
-## Screenshots
+- **Randomizer:** a new game of shuffled items, dungeons and entrances in one press.
+- **Mods:** a built-in browser and installer, Linkle of the Sky and older character models included.
+- **4K textures and ReShade:** Henriko Magnifico's pack and presets.
+- **Sharper and faster:** 30 to 120 fps or unlocked, up to 4x resolution, 21:9 ultrawide, AMD FSR 1 / 3.1 / 4, NVIDIA DLSS / DLAA.
+- **Play your way:** controller with gyro, or keyboard + mouse with mouse-drawn sword strikes.
+- **Runs on older PCs:** AVX1 CPUs are supported (see below).
 
-Running natively on Windows (Vulkan, 21:9 ultrawide).
+## How to play
 
-| | |
-|---|---|
-| ![Skyloft field](docs/media/screenshot-1.png) | ![Skyloft bell](docs/media/screenshot-2.png) |
-| ![Fighting a Deku Baba in Faron Woods](docs/media/shot-baba-fight.jpg) | ![Faron Woods meadow](docs/media/shot-pouch-meadow.jpg) |
-| ![In-game Visuals menu with ReShade presets](docs/media/shot-reshade-presets.jpg) | ![In-game Mods browser](docs/media/shot-mods-browser.jpg) |
+Download from **[Releases](https://github.com/Ramasanjaya22/SkywardRecomp/releases/latest)**:
+
+| System | File | Then |
+|---|---|---|
+| Windows x64 | `*-windows.zip` | unzip, run `SkywardRecomp/skywardrecomp.exe` |
+| Linux x86_64 / aarch64 | `*.AppImage` | `chmod +x`, run |
+| Windows ARM64, macOS (Apple Silicon) | `*-windows-aarch64.zip`, `*.dmg` | experimental |
+
+On the start screen, choose your copy of *Skyward Sword HD*, **1.0.0 base game** (`01002DA013484000`, `v0`):
+
+- an `.nsp`, `.xci`, `.nup`, `.dnsp` or `.dxci`, or
+- a folder with its `exefs` and `romfs`.
+
+The first setup builds the game code and takes a few minutes. You need a GPU with Vulkan 1.3 (Metal on macOS).
+
+- **RecompLauncher:** install SkywardRecomp there and it sets everything up and keeps it updated
+  ([`recomplauncher.json`](recomplauncher.json)).
+- **AVX1 CPU** (no AVX2, such as Sandy / Ivy Bridge): choose **Settings > Game > CPU baseline > AVX1** *before* setting
+  the game up.
+- **Without a window:** `skywardrecomp --prepare --game=<copy>`, then `skywardrecomp --play`.
+
+Full guide: [docs/SETUP.md](docs/SETUP.md). Saves and transfers: [docs/saves.md](docs/saves.md).
+
+## Randomizer (experimental)
+
+Open **Mods > Randomizer** on the start screen (or F1 in game). It uses
+[sshd-rando](https://github.com/mint-choc-chip-skyblade/sshd-rando), needs the game's **1.0.1 update**, and works on
+your own files.
+
+1. Pick a style: **Beginner, Classic, Adventure** or **Chaos**.
+2. Press **Create my game**. The first time it downloads the randomizer (about 100 MB) and prepares about 3 GB of files.
+3. Play. Your normal saves are not touched: each randomized game keeps its own.
+
+**Customize** has every generator option, share codes let a friend play the same world, and there is an Archipelago
+connection for tools. Details: [docs/randomizer.md](docs/randomizer.md).
 
 ## Mods
 
-Texture and model mods load in game. Nothing below is shipped here; each is its author's work, and you get it from their
-page.
+Open **Mods** to browse, download and switch mods on. Nothing below is shipped here; each is its author's work.
 
-- **[Henriko Magnifico](https://www.henrikomagnifico.com/zelda-skyward-sword-4k):** the 4K texture pack and the ReShade
-  presets (see Texture packs below).
-- **[Linkle of the Sky](https://gamebanana.com/mods/646616)** by Natalie_Inkwell: Linkle's model in place of Link's. The
-  Mods page installs it in one click.
-
-Two examples:
+- **[Linkle of the Sky](https://gamebanana.com/mods/646616)** by Natalie_Inkwell installs in one click. Character mods
+  such as Twilight Princess Link, Hero of Time and Capless work too.
+- **[Henriko Magnifico's 4K textures](https://www.henrikomagnifico.com/zelda-skyward-sword-4k)** and ReShade presets:
+  download from the author, then **Install from zip** under **Mods > Textures**.
+- Your own: **From Folder** on the Mods page, including mods with patched game code.
 
 | | |
 |---|---|
 | ![Character model mod](docs/media/mod-2b.png) | ![Character model mod](docs/media/mod-cj.png) |
 
-## Progress
+Details: [docs/mods.md](docs/mods.md).
 
-**Overall: 100%**
+## Screenshots
 
-```
-[████████████████████] 100%
-```
-
-Boot to the title screen, audio, the Vulkan and Metal renderers, frame pacing, ultrawide, keyboard + mouse, mods, texture
-packs, ReShade presets and the launcher are done. CI builds and tests Windows, Linux and macOS.
-
-## Setup
-
-Start here: [docs/SETUP.md](docs/SETUP.md) (requirements, game files, prod.keys, troubleshooting).
-
-See [Saving and transferring data](docs/saves.md) for backups and emulator save transfers.
-
-## Arabic language packs
-
-Choose **General → Language → Arabic (language pack)** and restart after installing a compatible pack.
-It uses US English as the base. With no pack installed or with `LARECOMP_NO_MODS` set, the game falls back to English.
-The launcher and settings remain in English.
-
-Pack builders should place whole replacement files under `languages/ar/romfs/` in the data folder, using exact
-RomFS paths, including the required `US/Font/en_US/normal_00.brfnt`. Remove `languages/ar/ready` before updating
-and create this marker file last. These files take priority over ordinary mods.
-Use logical UTF-16 text with the original message tags and supply BRFNT fonts covering Arabic
-presentation forms, including separate lam and alef. Build replacements locally from the player's own files.
-Keep all game data out of this repository.
-
-## Settings menu
-
-F1 opens it in the game; the start screen has the same pages, except Cheats. A greyed row says what it needs, for example "Needs Mouse combat". A **Restart** tag marks a setting that applies on the next launch. **Reset this page** at the bottom of Video, Audio, Controls and Cheats puts that page back to its defaults after a second press; window state (Fullscreen, monitor, aspect), key bindings and your stick and gyro calibration stay. **Cheats** turns on the optional cheats; each row says what it does.
-
-**NVIDIA DLSS / DLAA** (Video → upscaler) needs an NVIDIA RTX GPU and the Windows x64 or Linux x86_64 release
-(they ship NVIDIA's DLSS runtime next to the exe). It is greyed out on other GPUs and builds, and the row says why. **AMD FSR 3.1 / 4** works on any GPU; the Windows x64 release ships AMD's FSR DLLs next to the exe. On Linux x86_64 press **Install FSR 4** under it (start screen Settings or the in-game menu): it downloads a native build of FSR 4 (about 70 MB, checked against the release's SHA256SUMS) into your data folder, no restart needed.
-
-**It is on by default** where it can run: with the Upscaler left on its default (Reset this page puts it back), a card with 8 GB or more of video memory that runs DLSS (RTX) or FSR (any GPU with the runtime above) uses it, DLSS first; the FSR row is then FSR in its Native AA mode. Pick any other upscaler (or switch the engine off) and your choice stays. Cards with less memory, and integrated GPUs, keep the plain upscaler.
-
-## Keyboard + mouse
-
-Controls tab → **Keyboard and mouse** → **Keyboard + Mouse preset** applies the preset and turns on Mouse camera, Mouse combat and Free camera look (the mouse camera needs Free camera). Mouse sensitivity appears under them; with Mouse combat on, so do slash deadzone, diagonal snap and the RMB shield bash toggle. **Keyboard map** shows the bound keys on a layout.
-
-![PC control guide: keyboard and mouse layout](docs/media/controls-keyboard-mouse.jpg)
-
-| Input | Action |
+| | |
 |---|---|
-| W A S D | move |
-| Mouse | camera, aiming |
-| Left click | click and drag in a direction to slash, or click and release to thrust. shake horizontally to do a spin attack, or vertically to do a fatal blow. |
-| Middle click | thrust |
-| G | point sword with mouse without attacking, raise or lower bomb flowers, strum harp (basically anything you would use the right stick for that isn't camera or sword-related) |
-| Right click | target; with **RMB shield bash** on and your shield raised, a fresh press also bashes |
-| C | raise shield and shield bash |
-| Mouse 4 (held) | aim the item, then left click uses it |
-| Shift / Space / E / F | sprint / jump / interact / item action |
-| Q | free camera toggle |
-| R | equipment wheel |
-| T | adventurer's pouch |
-| Tab / M | inventory / map |
-| Esc | overlay menu |
-| 1 | D-pad up (look/dowse) |
-| 2 | D-pad right (help) |
-| 3 | D-pad down (Fi, call Loftwing) |
-| 4 | D-pad left |
+| ![Skyloft field](docs/media/screenshot-1.png) | ![Skyloft bell](docs/media/screenshot-2.png) |
+| ![Fighting a Deku Baba in Faron Woods](docs/media/shot-baba-fight.jpg) | ![Faron Woods meadow](docs/media/shot-pouch-meadow.jpg) |
 
-## Texture packs (Vulkan, experimental)
+## More
 
-Download the pack from its author's page. The start screen's **Textures** page links Henriko Magnifico's 4K pack in its
-**Get the 4K pack** row; the app never downloads, bundles or ships a pack.
-
-Open **Textures** on the start screen, press **Install from zip...** or **Install from folder...** and pick what you
-downloaded. The whole download is fine: the launcher looks through it and keeps the texture files, so you don't have to
-find the textures folder yourself. Restart the game afterwards. The log shows a `[texpack] N pack file(s) in ...` line,
-then `[texpack] replaced ...` lines as textures swap in.
-
-**Replace textures** turns replacement on or off. **Size cap** sets the largest uploaded image (Full, 2048 or 1024);
-lower sizes save VRAM. Each installed pack has its own enable toggle, **Open folder** and **Remove**. The switch and the
-cap apply at the next launch. Texture packs need the Vulkan renderer: they're experimental and don't load with Metal
-yet.
-
-Power users can skip the launcher. Put DDS or PNG files in `textures/` under the data root (next to `extracted/` and
-`save/`); subfolders are scanned too. Filenames follow Kenji-NX: `<prefix>_<32 hex XXH3-128>_<w>x<h>x<d>.dds`, for
-example `tex2d_99aa06d3014798d86001c324468d497f_1024x1024x1.dds`. A PNG is found by its hash and uploaded at the
-pack's size (a smaller PNG stays at the game's size), with mips from the pack or resampled from level 0; the size cap
-clamps it. A DDS uploads block for block at its own size, so its dimensions must be a power-of-two multiple of the game
-texture's. Only BC1, BC3, BC5 and BC7 files matching the game texture's format are used; depth textures are never
-replaced. The first 20 replacements are logged as `[texpack] replaced <texture> with <file>`, then the total at exit; a
-missing file or a wrong format is logged once and the game texture is kept. Kenji-NX's level/slice form (`..._0x0.dds`)
-is accepted too.
-
-### ReShade presets (Vulkan, experimental)
-
-The Henriko download also carries ReShade presets and their shaders. The same **Install from zip...** or **Install from
-folder...** step copies them into `reshade/` under the data root; nothing from the download is bundled with the app.
-The app itself ships a small MIT-licensed starter set (the **SkywardRecomp_Subtle** and **SkywardRecomp_Glamarye**
-presets with the shaders they use: Deband, CAS and Glamarye Fast Effects), copied into `reshade/` the first time it runs
-and never over a file you have. Its authors and licenses are in `reshade/NOTICES.md`.
-Open **Visuals** on the start screen, switch **Post-processing** on and pick a preset by its file name. It applies live,
-on the game picture only, so the menu and on-screen text are never graded. The line under the switch reports what
-compiled and names any technique that failed. It's off at every launch and needs the Vulkan renderer; Metal has no
-post-processing yet.
+- **Settings:** F1 in game, or on the start screen.
+- **Controls:** [keyboard + mouse and Wii Remote](docs/controls.md).
+- **DLSS and FSR:** press **Install** under the switch in Settings > Graphics ([details](docs/upscalers.md)).
 
 ## Legal
 
 - Code in this repository: MIT, see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - The license does not cover Nintendo's game or trademarks.
+- The start screen background is fan artwork, not official Nintendo art (since v0.9.1). The characters in it belong to Nintendo.
 - Do not open issues or PRs containing game files, keys, extracted data or instructions for obtaining them.
 
 ## Credits
@@ -182,16 +103,17 @@ SkywardRecomp stands on the work of these projects. Thank you.
 
 - **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai: the base of this project (recompiler pipeline,
   runtime, HLE services, Vulkan backend). MIT.
+- **[sshd-rando](https://github.com/mint-choc-chip-skyblade/sshd-rando)**: the Skyward Sword HD randomizer behind the Randomizer page; downloaded by the app when you use it, not bundled.
 - **nxnative** and **MacNativeGames**: the runtime and target layer that LAS Recomp builds on (see
   `ss-reference/COPIES-mac-port.md` for exact sources). MIT.
 - **Ryujinx**: Maxwell shader translator sources (`third_party/ryujinx`). MIT.
 - **[Kenji-NX](https://git.ryujinx.app/projects/Kenji-NX)**: texture-pack filename scheme and XXH3-128 identity (`runtime/nvn/xxh3_128.c`). MIT.
 - **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut. MIT.
 - **[SMAA](https://github.com/iryoku/smaa)** by Jorge Jimenez et al.
-- **[NVIDIA DLSS](https://github.com/NVIDIA/DLSS)**: the DLSS / DLAA upscaler; the Windows x64 and Linux x86_64
-  releases ship its runtime (`nvngx_dlss.dll`, `libnvidia-ngx-dlss.so`) under NVIDIA's license (`NVIDIA-DLSS-LICENSE.txt`).
+- **[NVIDIA DLSS](https://github.com/NVIDIA/DLSS)**: the DLSS / DLAA upscaler; its runtime (`nvngx_dlss.dll`,
+  `nvngx_dlssg.dll`, `libnvidia-ngx-dlss*.so.*`) is downloaded by the player, not bundled; it is under NVIDIA's license.
 - **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)**: the FSR 3.1 / 4 upscaler; the Windows x64
-  release ships AMD's signed `amd_fidelityfx_*_vk.dll` under AMD's license (`AMD-FidelityFX-LICENSE.md`). On Linux x86_64 the
+  build loads the player's signed `amd_fidelityfx_*_vk.dll` (downloaded separately, under AMD's license). On Linux x86_64 the
   start screen installs a native library built from that DLL with **[fsr4up-vk](https://github.com/auz466/fsr4up-vk)** by
   Austin (MIT; `tools/build_fsr_native.sh`, published on its own release by `.github/workflows/fsr-native.yml`).
 - **[RenHDrum](https://github.com/trzz1214/RenHDrum)** by Three-Dola: Switch HD Rumble for Pro Controller, DualSense and Xbox pads;
@@ -199,6 +121,10 @@ SkywardRecomp stands on the work of these projects. Thank you.
 - **[RenderDoc](https://renderdoc.org)** by Baldur Karlsson: used for GPU capture debugging.
 - **[libnx / switchbrew](https://github.com/switchbrew/libnx)**: Switch OS structures and service references.
 - **BIZ UDPGothic, Baloo 2, DejaVu** fonts: see `third_party/fonts/`.
+- **[dav1d](https://code.videolan.org/videolan/dav1d)**: the CPU AV1 video decoder (BSD-2-Clause), linked through FFmpeg for
+  the optional AV1 movie video setting.
+- **[SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB)**: the gamepad mappings for the Mayflash DolphinBar
+  (`runtime/dolphinbar_map.h`; zlib licence, Copyright (C) 1997-2025 Sam Lantinga).
 - **[Kenney's Cursor Pack](https://kenney.nl/assets/cursor-pack)** by Kenney. CC0: the in-app mouse cursor (`runtime/ui/assets/cursor.png`).
 
 Not affiliated with any of the above or with Nintendo.

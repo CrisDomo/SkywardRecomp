@@ -15,10 +15,11 @@ The build itself stays where it is: `runtime/gamebuild.c`. The page is a view ov
 | Piece | Where | What it does |
 |---|---|---|
 | Progress callback | `runtime/gamebuild.h` `GameBuildOpts.progress(double, const char*)` | one fraction + one short step string |
-| Per-unit state | `runtime/gamebuild.c:494` (`nrun < jobs && next < units.n`) | known inside the loop, not reported |
+| Per-unit state | `runtime/compile_pool.h` (Rust: `builder/crates/runtime/src/compile_pool.rs`; C with `RUST_RT=0`) | `CompilePoolStatus`: units left, reused, compiled, bytes done, the first failure |
 | Generator progress | `runtime/gamebuild.c:205` `read_gen_log` | parses `: progress <ci>/<n> files <k>` out of the generator's log |
 | Cancel | `GameBuildOpts.cancelled` | polled on the build thread; completed objects stay |
 | Build cache | `runtime/build_cache.cpp`, spec at `gamebuild.c:366` | `GAMELIB_BASE_ID`, `GAMELIB_CFLAGS`, `GAMELIB_SHARED`, pointer size, zig target |
+| Update shortcut | `runtime/build_cache.cpp` `build_cache_published_units` | same generator, game files, compilers, flags and headers as the installed library: nothing is generated, its objects are checked and linked again (about 2 s; 11 s when the generator changed). The log line `[gamebuild] seconds:` gives each stage |
 | Failure reason | `gamebuild_run(..., char *why, size_t)` | **one** 256-byte string; helper's last log line via `log_tail()` (`gamebuild.c:226`) |
 | Progress UI | `runtime/ui/launcher.mm:1097` `draw_busy_overlay` | one bar, one line, Cancel |
 | Failure UI | `launcher.mm:305` `set_failure` | 6 fixed cases, fixed hints, no log |
@@ -155,7 +156,7 @@ one, and records the stage/unit it was called for.
    start time, parameters, each stage, exit codes, result. It answers "what did it do last time"
    without a shell, and it is what §3.2's "left" estimate is computed from.
 
-5. **A short classifier**, ported from `tools/log_triage.py`'s `NOTABLE` table (already written and
+5. **A short classifier**, ported from ``skytools log-triage``'s `NOTABLE` table (already written and
    tested, MIT, same project lineage): each known pattern becomes one line above the pane —
    "out of memory", "Control Flow Guard stopped the generator" (`gamebuild_cfg_stopped`),
    "generator crashed on main_465". The full text stays in the pane.

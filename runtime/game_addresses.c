@@ -92,7 +92,7 @@ const GameVersion *game_version(void) { return g_version; }
 static const struct { uint64_t hash; uint8_t versions; } romfs_files[] = {
 #include "game_addresses/romfs_files.h"
 #if !defined(ROMFS_SS_VERSIONS)
-#error "stale romfs_files.h: run python3 tools/romfs_files.py"
+#error "stale romfs_files.h: run cargo run --manifest-path builder/Cargo.toml -p skyward-tools -- romfs-files"
 #endif
 };
 enum { ROMFS_ENTRIES = sizeof romfs_files / sizeof *romfs_files };
@@ -125,7 +125,7 @@ GameRomfsCheck *game_romfs_check_begin(const GameVersion *v) {
 uint64_t game_romfs_hash(const char *rel, uint64_t size) {
     char digits[24];
     snprintf(digits, sizeof digits, "%llu", (unsigned long long)size);
-    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a 64 of "<rel>\0<size>", as tools/romfs_files.py
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a 64 of "<rel>\0<size>", as skytools romfs-files
     for (const unsigned char *p = (const unsigned char *)rel; ; p++) {
         h = (h ^ *p) * 0x100000001b3ull;
         if (!*p) break;

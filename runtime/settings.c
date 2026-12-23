@@ -6,6 +6,12 @@
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "hle.h"
 #include "hle/mouse_sword.h"  // MS_*: one range and one default for the mouse combat settings (settings, menu, step)
@@ -20,14 +26,19 @@ static const char *settings_file(void) {
     return e && *e ? e : "skywardrecomp.ini";
 }
 
-const char *const g_screen_filters[N_SCREEN_FILTERS] = {"Off", "Grayscale", "Vivid", "4K Mod (Civer)"};
-// Saved value names/positions frozen in tools/test_settings_keys.py: append only.
-static const char *const k_screen_filter_keys[N_SCREEN_FILTERS] = {"off", "grayscale", "vivid", "civer"};  // (else: off)
-// Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+const char *const g_screen_filters[N_SCREEN_FILTERS] = {"Off", "Grayscale", "Vivid"};
+// Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
+static const char *const k_screen_filter_keys[N_SCREEN_FILTERS] = {"off", "grayscale", "vivid"};  // (else: off)
+// Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
 static const char *const k_latency_keys[] = {"off", "anti_lag", "reflex"};  // (LATENCY_OFF, LATENCY_ANTI_LAG, LATENCY_REFLEX)
 
 Settings g_settings = {
+#if defined(__ANDROID__) && defined(__x86_64__)
+    // Android x86_64 AVDs only guarantee AVX1; use the portable game-code baseline by default there.
+    .game_isa = GAME_ISA_V2,
+#endif
     .aspect = ASPECT_UNLOCKED,
+    .hud_edges = false,
     .fullscreen = false,
     .volume = 1.0f,
     .free_cam_sens = 1.0f,
@@ -46,8 +57,15 @@ Settings g_settings = {
     .dsu_enabled = false,
     .dsu_host = "127.0.0.1",
     .dsu_port = 26760,
+    .bridge = false,
+    .bridge_port = 38660,
     .reverb = true,
     .movie_audio = true,
+    .movie_av1 = false,
+    .music_volume = 1.0f,
+    .effects_volume = 1.0f,
+    .battle_music = true,
+    .audio_output = AUDIO_OUT_STEREO,
     .rumble = true,
     .skip_launcher = false,
     .rumble_strength = 100,
@@ -84,12 +102,12 @@ Settings g_settings = {
 // regionJP/JPja, regionKR/KRkr, regionTW/TWch, regionCN/CNch), and the game picks one from the system language it
 // reads back (runtime/services/am.c), exactly as it does on the console. Codes as the Switch reports them, except for
 // the Chinese ones: the game only recognizes zh-Hans / zh-Hant and falls back to Japanese when told zh-CN / zh-TW.
-// Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+// Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
 const char *const g_language_codes[N_LANGUAGES] = {"auto", "ja", "en-US", "es", "fr", "de", "it", "nl", "ru", "ko",
-                                                   "zh-Hans", "zh-Hant", "ar"};
+                                                   "zh-Hans", "zh-Hant", "ar", "es-419"};
 const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "Spanish", "French", "German",
                                                    "Italian", "Dutch", "Russian", "Korean", "Chinese (Simplified)",
-                                                   "Chinese (Traditional)", "Arabic (language pack)"};
+                                                   "Chinese (Traditional)", "Arabic (language pack)", "Spanish (LatAm)"};
 
 // LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es), en-US when it is none of the game's. Linux only:
 // macOS / Windows apps get no locale variables from the system, so Auto is English there (pick one in settings).
@@ -116,6 +134,21 @@ static const char *host_language(void) {
         }
         return traditional ? "zh-Hant" : "zh-Hans";
     }
+    if (!strncmp(e, "es", 2) && (e[2] == '_' || e[2] == '-')) {
+        // Latin American Spanish locales (es-419, es-MX, es-AR, ...): the game's own "es" text is the
+        // region's variant on a US dump; keep the LatAm choice distinct in our own lists (#47).
+        static const char *const latam[] = {"419", "mx", "ar", "cl", "co", "pe", "ve", "uy", "py", "bo",
+                                            "ec", "gt", "cu", "do", "hn", "ni", "pa", "sv", "cr", "pr"};
+        char loc[64];
+        snprintf(loc, sizeof loc, "%s", e);
+        loc[strcspn(loc, ".@")] = 0;
+        for (char *cp = loc; *cp; ++cp) *cp = (char)tolower((unsigned char)*cp);
+        char *next;
+        strtok_r(loc, "_-", &next);  // the language subtag
+        for (char *part = strtok_r(NULL, "_-", &next); part; part = strtok_r(NULL, "_-", &next))
+            for (size_t i = 0; i < sizeof latam / sizeof latam[0]; i++)
+                if (!strcmp(part, latam[i])) return "es-419";
+    }
     char l[8] = {0};
     size_t n = 0;
     for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && n < sizeof l - 1; p++) l[n++] = *p;
@@ -129,10 +162,18 @@ static const char *host_language(void) {
 const char *settings_language(void) {
     int i = g_settings.language;
     if (i == LANG_ARABIC_PACK) return "en-US";  // the pack overlays the US English assets
-    return i > LANG_AUTO && i < N_LANGUAGES ? g_language_codes[i] : host_language();
+    const char *c = i > LANG_AUTO && i < N_LANGUAGES ? g_language_codes[i] : host_language();
+    return !strcmp(c, "es-419") ? "es" : c;  // the game reads plain "es"; the variant is ours to name (#47)
+}
+
+// The -march flag the game code is built with for the selected baseline (runtime/gamebuild.c).
+const char *settings_isa_march(void) {
+    return g_settings.game_isa == GAME_ISA_V2 ? "-march=x86-64-v2" : "-march=x86-64-v3";
 }
 
 const char *settings_language_name(void) {
+    if (g_settings.language == LANG_ES_LATAM) return g_language_names[LANG_ES_LATAM];
+    if (g_settings.language == LANG_AUTO && !strcmp(host_language(), "es-419")) return g_language_names[LANG_ES_LATAM];
     const char *c = settings_language();
     for (int i = 0; i < N_LANGUAGES; i++)
         if (!strcmp(c, g_language_codes[i])) return g_language_names[i];
@@ -244,7 +285,7 @@ static Settings g_defaults;  // g_settings as built, before the file: what the m
 void settings_reset_video(void) {  // (the window's own state - fullscreen, monitor, aspect - is left as it is)
     Settings *d = &g_defaults, *s = &g_settings;
     s->anisotropy = d->anisotropy, s->anti_lag = d->anti_lag, s->latency = d->latency, s->framegen = d->framegen;
-    s->antialias = d->antialias;
+    s->antialias = d->antialias, s->hud_edges = d->hud_edges;
     s->ao_quality = d->ao_quality, s->fps_target = d->fps_target;
     s->lod_bias = d->lod_bias, s->screen_filter = d->screen_filter;
     s->shadow_quality = d->shadow_quality, s->sharpen = d->sharpen, s->vsync = d->vsync;
@@ -256,6 +297,9 @@ void settings_reset_video(void) {  // (the window's own state - fullscreen, moni
 void settings_reset_audio(void) {
     g_settings.volume = g_defaults.volume, g_settings.reverb = g_defaults.reverb;
     g_settings.movie_audio = g_defaults.movie_audio;
+    g_settings.movie_av1 = g_defaults.movie_av1;
+    g_settings.music_volume = g_defaults.music_volume, g_settings.effects_volume = g_defaults.effects_volume;
+    g_settings.battle_music = g_defaults.battle_music, g_settings.audio_output = g_defaults.audio_output;
 }
 
 void settings_reset_cheats(void) {  // (one-time writes - max hearts, wallet, shield - are actions, not settings)
@@ -313,15 +357,18 @@ void settings_log_upscaler_clamp(void) {
 
 void settings_load(void) {
     static bool loaded;
-    if (loaded) return;
-    loaded = true;
-    g_defaults = g_settings;
-    // (the LAS Recomp era's name: carried over once, so an existing data folder keeps its settings)
-    const char *e = getenv("LARECOMP_SETTINGS");
-    if (!(e && *e)) {
-        FILE *have = fopen("skywardrecomp.ini", "r");
-        if (have) fclose(have);
-        else if (rename("larecomp.ini", "skywardrecomp.ini") == 0) LOG("[settings] larecomp.ini -> skywardrecomp.ini\n");
+    if (loaded) {
+        g_settings = g_defaults;  // (in-place reboot: reread the ini, including changes written outside the menu)
+    } else {
+        loaded = true;
+        g_defaults = g_settings;
+        // (the LAS Recomp era's name: carried over once, so an existing data folder keeps its settings)
+        const char *e = getenv("LARECOMP_SETTINGS");
+        if (!(e && *e)) {
+            FILE *have = fopen("skywardrecomp.ini", "r");
+            if (have) fclose(have);
+            else if (rename("larecomp.ini", "skywardrecomp.ini") == 0) LOG("[settings] larecomp.ini -> skywardrecomp.ini\n");
+        }
     }
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) return;
@@ -336,11 +383,20 @@ void settings_load(void) {
         int fields = sscanf(line, " %63[^= ] = %127[^\n]", key, val);
         if (fields < 1) continue;
         if (fields != 2) continue;
-        if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
+        if (!strcmp(key, "hud_edges")) g_settings.hud_edges = atoi(val) != 0;
+        else if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
+        else if (!strcmp(key, "movie_av1"))
+            g_settings.movie_av1 = atoi(val) != 0 || !strcmp(val, "cpu") || !strcmp(val, "on");
+        else if (!strcmp(key, "music_volume")) g_settings.music_volume = (float)atof(val);
+        else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = (float)atof(val);
+        else if (!strcmp(key, "battle_music")) g_settings.battle_music = atoi(val) != 0;
+        else if (!strcmp(key, "audio_output"))
+            g_settings.audio_output = !strcmp(val, "mono") ? AUDIO_OUT_MONO : !strcmp(val, "5.1") ? AUDIO_OUT_51
+                                      : !strcmp(val, "7.1") ? AUDIO_OUT_71 : AUDIO_OUT_STEREO;
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
         else if (!strcmp(key, "vsync")) g_settings.vsync = atoi(val) != 0;
         else if (!strcmp(key, "texpack")) g_settings.texpack = atoi(val) != 0;
@@ -355,10 +411,10 @@ void settings_load(void) {
                 if (!strcmp(val, k_latency_keys[i])) g_settings.latency = i, have_latency = true;
         }
         else if (!strcmp(key, "framegen")) g_settings.framegen = framegen_parse(val);
-        else if (!strcmp(key, "fps")) {  // (auto, 30, 60, 90, 120, unlocked: anything else is auto)
+        else if (!strcmp(key, "fps")) {  // (auto, unlocked, or any rate in 24..240: the target itself)
             int n = atoi(val);
             g_settings.fps_target = !strcmp(val, "unlocked") ? FPS_UNLOCKED
-                                  : n == 30 || n == 60 || n == 90 || n == 120 ? n : FPS_AUTO;
+                                  : n >= 24 && n <= 240 ? n : FPS_AUTO;
         }
         else if (!strcmp(key, "anisotropy")) {  // (0, 2, 4, 8, 16: other values round down)
             int n = atoi(val);
@@ -371,8 +427,7 @@ void settings_load(void) {
             if (g_settings.res_auto) { g_settings.res_mode = g_default_res_mode; continue; }
             g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
-                                  (n >= 1 && n <= 2) ? n : (n >= 3 && n <= 8) ? 2 : RES_MATCH;  // (3x/4x hidden: not optimised yet; 5x-8x were removed)
-            if (n >= 3 && n <= 8) LOG("[settings] resolution %dx -> 2x (3x and 4x are hidden for now)\n", n);
+                                  (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x map to 4x)
         }
         else if (!strcmp(key, "upscaler")) {  // (metalfx / fsr1: this OS's; auto: never chosen, the GPU's default)
             g_settings.upscaler_auto = !strcmp(val, "auto");
@@ -419,6 +474,8 @@ void settings_load(void) {
         else if (!strcmp(key, "dsu_enabled")) g_settings.dsu_enabled = atoi(val) != 0;
         else if (!strcmp(key, "dsu_host")) strlcpy(g_settings.dsu_host, val, sizeof g_settings.dsu_host);
         else if (!strcmp(key, "dsu_port")) g_settings.dsu_port = atoi(val);
+        else if (!strcmp(key, "bridge")) g_settings.bridge = atoi(val) != 0;
+        else if (!strcmp(key, "bridge_port")) g_settings.bridge_port = atoi(val);
         else if (!strcmp(key, "motion_bias"))
             sscanf(val, "%f,%f,%f", &g_settings.motion_bias[0], &g_settings.motion_bias[1], &g_settings.motion_bias[2]);
         else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
@@ -438,11 +495,16 @@ void settings_load(void) {
             for (int i = 1; i < N_LANGUAGES; i++)
                 if (!strcmp(v, g_language_codes[i])) g_settings.language = i;
         }
+        else if (!strcmp(key, "game_isa"))  // ("v3" default; "v2" = AVX1 compatibility)
+            g_settings.game_isa = !strcmp(val, "v2") ? GAME_ISA_V2 : GAME_ISA_V3;
         else if (!strcmp(key, "tracker")) g_settings.tracker = atoi(val) != 0;
         else if (!strcmp(key, "tracker_filters")) g_settings.tracker_filters = atoi(val);
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else if (!strcmp(key, "look_asked")) g_settings.look_asked = atoi(val) != 0, look_key = true;
+        else if (!strcmp(key, "autocal_version")) g_settings.autocal_version = atoi(val);
+        else if (!strcmp(key, "autocal_plan")) snprintf(g_settings.autocal_plan, sizeof g_settings.autocal_plan, "%s", val);
+        else if (!strcmp(key, "autocal_fps")) g_settings.autocal_fps = (float)atof(val);
         else if (!strcmp(key, "recommended_pending")) g_settings.recommended_pending = atoi(val) != 0;
         else if (!strcmp(key, "onedrive_kept")) g_settings.onedrive_kept = atoi(val) != 0;
         else if (!strcmp(key, "chaos_letters"))
@@ -475,9 +537,21 @@ void settings_load(void) {
     if (!look_key) g_settings.look_asked = g_settings.aspect_asked;  // (a file from before it: asked only on a first launch)
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
+    // (#66: the music and effects levels, 0..200% like the volume; a hand-edited nan reads as the game's own level)
+    if (!isfinite(g_settings.music_volume)) g_settings.music_volume = 1.0f;
+    if (!isfinite(g_settings.effects_volume)) g_settings.effects_volume = 1.0f;
+    g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 2 ? 2 : g_settings.music_volume;
+    g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 2 ? 2 : g_settings.effects_volume;
     if (!isfinite(g_settings.free_cam_sens)) g_settings.free_cam_sens = 1.0f;  // a hand-edited nan/inf must not reach the ini
     if (g_settings.free_cam_sens < 0.25f) g_settings.free_cam_sens = 0.25f;
     if (g_settings.free_cam_sens > 2.0f) g_settings.free_cam_sens = 2.0f;
+    // Free camera is off unless it was turned on (its only switch, the Controls row or the Keyboard + Mouse preset, which
+    // turns it on together with Mouse camera). The mouse camera is built on it, so the two can never disagree in the file:
+    // a hand-edited mouse_camera without free_cam would advertise a camera that does nothing. Turning Mouse camera on in
+    // the Controls tab still switches Free camera on with it (controls_ui.mm).
+    if (!g_settings.free_cam) g_settings.mouse_camera = false;
+    if (!isfinite(g_settings.autocal_fps) || g_settings.autocal_fps < 0.0f) g_settings.autocal_fps = 0.0f;
+    if (g_settings.autocal_version < 0) g_settings.autocal_version = 0;
     if (!isfinite(g_settings.mouse_sens)) g_settings.mouse_sens = 1.0f;
     if (g_settings.mouse_sens < 0.25f) g_settings.mouse_sens = 0.25f;
     if (g_settings.mouse_sens > 4.0f) g_settings.mouse_sens = 4.0f;
@@ -505,6 +579,7 @@ void settings_load(void) {
     if (!isfinite(g_settings.gyro_sens)) g_settings.gyro_sens = 1.0f;
     if (g_settings.gyro_sens < 0.1f) g_settings.gyro_sens = 0.1f;
     if (g_settings.gyro_sens > 2.0f) g_settings.gyro_sens = 2.0f;
+    if (g_settings.bridge_port < 1024 || g_settings.bridge_port > 65535) g_settings.bridge_port = 38660;  // (a hand-edited port)
     if (g_settings.dsu_port < 1 || g_settings.dsu_port > 65535) g_settings.dsu_port = 26760;  // (a hand-edited port)
     if (!g_settings.dsu_host[0]) snprintf(g_settings.dsu_host, sizeof g_settings.dsu_host, "127.0.0.1");
     for (int i = 0; i < 3; i++)
@@ -517,18 +592,42 @@ void settings_load(void) {
         if (*cheat_speeds[i] > 2.0f) *cheat_speeds[i] = 2.0f;
     }
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
+    const char *safe = getenv("LARECOMP_SAFE_START");  // (the crash dialog's "Restart without mods and cheats")
+    if (safe && *safe && *safe != '0') settings_reset_cheats();
     settings_log_upscaler_clamp();
 }
 
+// skywardrecomp.ini is written whole to <file>.tmp, synced, then renamed over the old one: a crash, a power cut or a
+// full disk mid-write leaves the previous settings, never a cut-off file
+static void settings_commit(FILE *f, const char *tmp, const char *path) {
+    bool ok = fflush(f) == 0 && !ferror(f);
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+    ok = fclose(f) == 0 && ok;
+    ok = ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    ok = ok && fsync(fileno(f)) == 0;
+    ok = fclose(f) == 0 && ok;
+    ok = ok && rename(tmp, path) == 0;
+#endif
+    if (!ok) {
+        LOG("[settings] cannot write %s: the previous settings are kept\n", path);
+        remove(tmp);
+    }
+}
+
 void settings_save(void) {
-    FILE *f = fopen(SETTINGS_FILE, "w");
-    if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", SETTINGS_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) { LOG("[settings] cannot write %s\n", tmp); return; }
     // The old anti_lag toggle and the new latency axis stayed one choice until the Latency row replaces it.
     int legacy_antilag = g_settings.latency == LATENCY_REFLEX ? 0 : g_settings.anti_lag;
     int saved_latency = g_settings.latency == LATENCY_REFLEX ? LATENCY_REFLEX
                         : legacy_antilag ? LATENCY_ANTI_LAG : LATENCY_OFF;
     fprintf(f, "# SkywardRecomp settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
+    fprintf(f, "hud_edges = %d\n", g_settings.hud_edges);
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
     fprintf(f, "reverb = %d\n", g_settings.reverb);
@@ -573,19 +672,20 @@ void settings_save(void) {
     fprintf(f, "controller_light = %d\n", g_settings.controller_light);
     fprintf(f, "background_input = %d\n", g_settings.bg_input);
     fprintf(f, "move_360 = %d\n", g_settings.move_360);
-    // Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+    // Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
     static const char *const prompts[] = {"auto", "nintendo", "xbox", "playstation"};
     fprintf(f, "prompts = %s\n", prompts[g_settings.prompts & 3]);
     fprintf(f, "menu_confirm = %s\n", g_settings.menu_confirm == MENU_CONFIRM_CONTROLLER ? "controller" : "game");
     fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
                                                      ? g_settings.language : LANG_AUTO]);
+    fprintf(f, "game_isa = %s\n", g_settings.game_isa == GAME_ISA_V2 ? "v2" : "v3");
     fprintf(f, "tracker = %d\n", g_settings.tracker);
     if (g_settings.tracker_filters >= 0) fprintf(f, "tracker_filters = %d\n", g_settings.tracker_filters);
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
     fprintf(f, "look_asked = %d\n", g_settings.look_asked);
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "onedrive_kept = %d\n", g_settings.onedrive_kept);
-    // Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+    // Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
     static const char *const letters[] = {"off", "explored", "map"};
     fprintf(f, "chaos_letters = %s\n", letters[g_settings.chaos_letters]);
     fprintf(f, "cheat_hearts = %d\ncheat_ammo = %d\ncheat_rupees = %d\n", g_settings.cheat_hearts, g_settings.cheat_ammo,
@@ -595,7 +695,7 @@ void settings_save(void) {
     fprintf(f, "vsync = %d\n", g_settings.vsync);
     fprintf(f, "fullscreen_monitor = %d\n", g_settings.fullscreen_monitor);
     fprintf(f, "anti_lag = %d\n", legacy_antilag);
-    // Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+    // Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
     fprintf(f, "cheat_stamina = %d\ncheat_invincible = %d\ncheat_skyward_strike = %d\ncheat_hit_range = %d\n",
             g_settings.cheat_stamina, g_settings.cheat_invincible, g_settings.cheat_skyward_strike, g_settings.cheat_hit_range);
     fprintf(f, "cheat_moonjump = %d\ncheat_loftwing = %d\ncheat_beetle = %d\n",
@@ -604,11 +704,46 @@ void settings_save(void) {
             g_settings.cheat_move_speed, g_settings.cheat_run_speed, g_settings.cheat_game_speed);
     fprintf(f, "texpack = %d\n", g_settings.texpack);
     fprintf(f, "texpack_max = %d\n", g_settings.texpack_max);
-    // Saved value names/positions frozen in tools/test_settings_keys.py: append only.
+    // Saved value names/positions frozen in builder/crates/repotests/tests/source_rules.rs: append only.
     if (g_settings.framegen >= 2) fprintf(f, "framegen = %d\n", g_settings.framegen);
     else fprintf(f, "framegen = %s\n", g_settings.framegen == FRAMEGEN_AUTO ? "auto" : "off");
     fprintf(f, "latency = %s\n", k_latency_keys[saved_latency]);
     fprintf(f, "dsu_enabled = %d\ndsu_host = %s\ndsu_port = %d\n", g_settings.dsu_enabled, g_settings.dsu_host, g_settings.dsu_port);
+    fprintf(f, "bridge = %d\nbridge_port = %d\n", g_settings.bridge, g_settings.bridge_port);
+    fprintf(f, "autocal_version = %d\nautocal_plan = %s\nautocal_fps = %.1f\n", g_settings.autocal_version,
+            g_settings.autocal_plan[0] ? g_settings.autocal_plan : "-", (double)g_settings.autocal_fps);
     fprintf(f, "recommended_pending = %d\n", g_settings.recommended_pending);
-    fclose(f);
+    fprintf(f, "music_volume = %.2f\neffects_volume = %.2f\nbattle_music = %d\naudio_output = %s\n", g_settings.music_volume,
+            g_settings.effects_volume, g_settings.battle_music,
+            g_settings.audio_output == AUDIO_OUT_MONO ? "mono" : g_settings.audio_output == AUDIO_OUT_51 ? "5.1"
+            : g_settings.audio_output == AUDIO_OUT_71 ? "7.1" : "stereo");
+    fprintf(f, "movie_av1 = %d\n", g_settings.movie_av1);
+    settings_commit(f, tmp, SETTINGS_FILE);
+}
+
+static Settings g_at_launch, g_at_boot;
+static bool g_booted;
+void settings_note_launch(void) { g_at_launch = g_settings; }
+void settings_note_boot(bool running) {
+    g_booted = running;
+    if (running) g_at_boot = g_settings;
+}
+static void restart_add(int *need, int what, char *labels, size_t n, const char *label) {
+    if (what > *need) *need = what;
+    size_t l = n ? strlen(labels) : 0;
+    if (l < n) snprintf(labels + l, n - l, "%s%s", l ? ", " : "", label);
+}
+int settings_restart_needed(char *labels, size_t n) {
+    int need = RESTART_NONE;
+    if (n) labels[0] = 0;
+    if (g_settings.anti_lag != g_at_launch.anti_lag) restart_add(&need, RESTART_APP, labels, n, "AMD Anti-Lag 2");
+    const int up = g_settings.upscaler;  // NGX starts with the process, only when DLSS / DLAA was chosen then
+    if (up != g_at_launch.upscaler && (up == UPSCALE_DLSS || up == UPSCALE_DLAA) &&
+        gpu_caps_why(up == UPSCALE_DLSS ? GPU_ENGINE_DLSS : GPU_ENGINE_DLAA) == GPU_WHY_STARTS_AT_LAUNCH)
+        restart_add(&need, RESTART_APP, labels, n, up == UPSCALE_DLSS ? "NVIDIA DLSS" : "NVIDIA DLAA");
+    if (g_booted) {  // (on the start screen the game boots next anyway: these apply then)
+        if (g_settings.language != g_at_boot.language) restart_add(&need, RESTART_GAME, labels, n, "Language");
+        if (g_settings.game_isa != g_at_boot.game_isa) restart_add(&need, RESTART_GAME, labels, n, "CPU baseline");
+    }
+    return need;
 }

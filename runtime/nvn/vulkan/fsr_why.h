@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 // Why the optional AMD FSR engine cannot run. Pure data: no Vulkan, no AMD types, testable on every OS
-// (tools/test_fsr.py). The Vulkan side fills the reason once at startup; the menu and the log read it.
+// (builder/crates/repotests/tests/ctests.rs). The Vulkan side fills the reason once at startup; the menu and the log read it.
 typedef enum {
     FSR_OK = 0,
     FSR_SWITCH_OFF,     // LARECOMP_VK_FSR=0

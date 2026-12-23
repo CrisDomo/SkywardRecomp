@@ -3,7 +3,7 @@
 // Left pane  (38%): Master toggle, search/filter, grouped preset list (with load badge & active indicator), file actions.
 // Right pane (62%): Selected preset header, anomaly banner, 3 sub-tabs (Pipeline, Tuning, Source/Info),
 //                   and sticky action bar (Save & Apply, Save As Copy, Reset).
-// Purely uses palette.h tokens (PAL_*) so test_ui_palette.py passes; all labels short & plain.
+// Purely uses palette.h tokens (PAL_*) so builder/crates/repotests/tests/text_checks2.rs passes; all labels short & plain.
 
 #include <SDL3/SDL.h>
 #include <ctype.h>
@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -76,12 +77,14 @@ struct ShaderMeta {
   bool found = false;
   std::vector<ShaderParamMeta> params;
   std::map<std::string, size_t> by_name;
+  std::vector<std::string> techniques;  // its "technique Name" declarations (listed even when the preset omits them)
 };
 
 struct TechniqueEntry {
   std::string tech;   // e.g. MXAO
   std::string fx;     // e.g. qUINT_mxao.fx
   bool enabled = true;
+  bool listed = true;  // false: a shader in the folder the preset never mentions (added switched off)
 };
 
 struct PresetDoc {
@@ -244,7 +247,9 @@ static std::string shader_category_tag(const std::string &fx) {
 
 static std::map<std::string, std::string> g_shader_index; // lower(basename) -> full path
 static std::string g_shader_index_root;
-static std::map<std::string, ShaderMeta> g_shader_meta_cache;
+// Shared: a rescan clears the cache while the Tune loop may still be reading an entry (visuals_draw keeps its own
+// reference, so the entry lives on until that loop is done).
+static std::map<std::string, std::shared_ptr<const ShaderMeta>> g_shader_meta_cache;
 
 static void scan_shader_dir_recursive(const std::string &dir) {
   // Use SDL_EnumerateDirectory so it works cleanly across Windows/Linux/macOS without <dirent.h> quirks
@@ -350,12 +355,12 @@ static bool extract_bool_attr(const std::string &blk, const char *attr) {
   return blk.compare(p, 4, "true") == 0 || (p < blk.size() && blk[p] == '1');
 }
 
-static const ShaderMeta &get_shader_meta(const char *root, const std::string &fx_name) {
+static std::shared_ptr<const ShaderMeta> get_shader_meta_shared(const char *root, const std::string &fx_name) {
   std::string key = to_lower_ascii(fx_name);
   auto it = g_shader_meta_cache.find(key);
   if (it != g_shader_meta_cache.end()) return it->second;
   if (!root || !*root || fx_name.empty()) {
-    auto res = g_shader_meta_cache.emplace(key, ShaderMeta());
+    auto res = g_shader_meta_cache.emplace(key, std::make_shared<const ShaderMeta>());
     return res.first->second;
   }
 
@@ -384,6 +389,22 @@ static const ShaderMeta &get_shader_meta(const char *root, const std::string &fx
       size_t n;
       while ((n = fread(buf, 1, sizeof buf, f)) > 0) src.append(buf, n);
       fclose(f);
+
+      // Its techniques: "technique Name ...". A preset that never mentions this shader leaves these to the list at
+      // the end of load_preset_doc, switched off, so a shader in the folder can be turned on from here.
+      for (size_t t = 0; (t = src.find("technique", t)) != std::string::npos;) {
+        const size_t after = t + 9;
+        if (t > 0 && (isalnum((unsigned char)src[t - 1]) || src[t - 1] == '_')) {
+          t = after;
+          continue;
+        }
+        size_t q = after;
+        while (q < src.size() && isspace((unsigned char)src[q])) q++;
+        size_t b = q;
+        while (q < src.size() && (isalnum((unsigned char)src[q]) || src[q] == '_')) q++;
+        if (q > b) meta.techniques.push_back(src.substr(b, q - b));
+        t = q > after ? q : after;
+      }
 
       size_t p = 0;
       while ((p = src.find("uniform", p)) != std::string::npos) {
@@ -480,8 +501,13 @@ static const ShaderMeta &get_shader_meta(const char *root, const std::string &fx
     }
   }
 
-  auto res = g_shader_meta_cache.emplace(key, std::move(meta));
+  auto res = g_shader_meta_cache.emplace(key, std::make_shared<const ShaderMeta>(std::move(meta)));
   return res.first->second;
+}
+
+// (valid until the next rescan: a caller that can trigger one while still reading keeps get_shader_meta_shared's pointer)
+static const ShaderMeta &get_shader_meta(const char *root, const std::string &fx_name) {
+  return *get_shader_meta_shared(root, fx_name);
 }
 
 // ---------------- Preset Parser, Writer & Analyzer ----------------
@@ -542,6 +568,35 @@ static PresetSummary summarize_preset_file(const char *root, const char *name_no
   else if (sum.tech_count >= 5) sum.tier = LOAD_MEDIUM;
   else sum.tier = LOAD_LIGHT;
   return sum;
+}
+
+// Every shader in reshade/shaders the preset does not mention, its techniques added switched off (listed == false).
+// Before, such a shader simply never appeared, so an effect the preset left out could not be turned on from here at
+// all (the "undetected shader" complaint). They stay out of the default view: "Show inactive shaders" (advanced) shows
+// them, and switching one on writes it into the preset like any other. Nothing is compiled until it is switched on.
+static void append_unlisted_shaders(const char *root, PresetDoc &doc) {
+  if (!root || !*root) return;
+  ensure_shader_index(root, false);
+  std::set<std::string> have;
+  for (size_t i = 0; i < doc.pipeline.size(); i++)
+    if (!doc.pipeline[i].fx.empty()) have.insert(to_lower_ascii(doc.pipeline[i].fx));
+  int added = 0;
+  for (auto it = g_shader_index.begin(); it != g_shader_index.end() && added < 400; ++it) {
+    if (!have.insert(it->first).second) continue;
+    const ShaderMeta &meta = get_shader_meta(root, it->first);
+    if (!meta.found) continue;
+    for (size_t t = 0; t < meta.techniques.size() && added < 400; t++) {
+      TechniqueEntry te;
+      te.tech = meta.techniques[t];
+      te.fx = it->first;
+      te.enabled = false;
+      te.listed = false;
+      doc.pipeline.push_back(te);
+      added++;
+    }
+  }
+  if (added)
+    fprintf(stderr, "[shaders] %d technique(s) of shaders this preset does not mention, listed switched off\n", added);
 }
 
 static bool load_preset_doc(const char *root, const std::string &filename, PresetDoc &doc) {
@@ -625,6 +680,7 @@ static bool load_preset_doc(const char *root, const std::string &filename, Prese
     }
   }
 
+  append_unlisted_shaders(root, doc);
   doc.orig_values = doc.values;
   doc.orig_pipeline = doc.pipeline;
   doc.orig_preprocessor = doc.preprocessor_defs;
@@ -1400,7 +1456,9 @@ extern "C" void visuals_draw(float scale) {
         int move_from = -1, move_to = -1;
         for (size_t i = 0; i < g_doc.pipeline.size(); i++) {
           auto &te = g_doc.pipeline[i];
-          if (!te.enabled && (!g_adv_mode || !g_show_disabled_techs)) continue;
+          // An entry stays listed when it is switched off: that row is how it is switched back on. Only a shader the
+          // preset never mentions (listed == false) is hidden until "Show inactive shaders" is on.
+          if (!te.enabled && !te.listed && (!g_adv_mode || !g_show_disabled_techs)) continue;
 
           ImGui::PushID((int)i);
           const ShaderMeta *meta = (can_act && !te.fx.empty()) ? &get_shader_meta(root, te.fx) : NULL;
@@ -1512,7 +1570,11 @@ extern "C" void visuals_draw(float scale) {
           const std::string &sec = shaders[si];
           if (!g_selected_fx.empty() && to_lower_ascii(sec) != to_lower_ascii(g_selected_fx)) continue;
 
-          const ShaderMeta &meta = get_shader_meta(root, sec);
+          // Shared ownership: changing a parameter below saves and rescans (apply_and_save_current ->
+          // visuals_rescan(true) -> ensure_shader_index), which clears g_shader_meta_cache; a plain reference into it
+          // would dangle for the rest of this loop (the crash when changing any parameter but the last one).
+          const std::shared_ptr<const ShaderMeta> meta_ref = get_shader_meta_shared(root, sec);
+          const ShaderMeta &meta = *meta_ref;
           auto sec_it = g_doc.values.find(sec);
           bool has_ini_keys = (sec_it != g_doc.values.end() && !sec_it->second.empty());
           if (!has_ini_keys && meta.params.empty()) continue;

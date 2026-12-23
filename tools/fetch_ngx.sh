@@ -3,8 +3,8 @@
 # (runtime/nvn/vulkan/dlss.c): the pinned release v310.9.16 from github.com/NVIDIA/DLSS, each file's sha256 checked
 # (the same files and hashes as Longshot's scripts/fetch.py). Into <folder> (default build/ngx-sdk): LICENSE.txt,
 # include/, the static NGX loader the Makefile links (lib/nvsdk_ngx_s.lib; Linux lib/libnvsdk_ngx.a) and DLSS's runtimes
-# (nvngx_dlss.dll and Frame Generation's nvngx_dlssg.dll; Linux libnvidia-ngx-dlss*.so.310.9.16), which the release ships
-# next to the exe. The platform defaults to this machine's. Then build with LARECOMP_NGX_SDK=<folder>.
+# (nvngx_dlss.dll and Frame Generation's nvngx_dlssg.dll; Linux libnvidia-ngx-dlss*.so.310.9.16): local dev and
+# build-time SDK; the release does not ship these runtimes (the player downloads them). The platform defaults to this machine's. Then build with LARECOMP_NGX_SDK=<folder>.
 # NVIDIA's files are under NVIDIA's own license (LICENSE.txt), not SkywardRecomp's.
 set -euo pipefail
 cd "$(dirname "$0")/.."

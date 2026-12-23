@@ -1,0 +1,11 @@
+exit 0
+stdout Base game: base.nsp
+stdout OK: ExeFS and RomFS verified for Skyward Sword HD 1.0.0 (01002DA013484000)
+file bfc037cc674cddfe4d3a2b97a2f1a12df5ec93452428911b16037c9a28c29514 extracted/v0/exefs/main
+file 84dd4775df7db0362a708dc7e1a0e4a84566978c0a9fcab5d5b9d232fd933fd4 extracted/v0/exefs/main.npdm
+file cd7f31da0772aba7b1e2d6e4b9dc15308ac29535c9434a6a82c3f8ed6c4f6a2e extracted/v0/exefs/rtld
+file 59e80942aa9f21157e3973fe72624183a31b860f1c5ffa1352121a1f2e2152e5 extracted/v0/exefs/sdk
+file 840a1022128bca84d145da4f555ccac1d29b520191a147417bdb5e4285c5fe56 extracted/v0/extraction-manifest.json
+file 4490471e2f80aa82b411f5098dc64e9c5fd47e332ed24fc4af72889a3610f208 extracted/v0/romfs/index.json
+file 78fa5af427694e8c7f19b109590cc9b2193972063f1fb20374c5aeee9e4f9a72 extracted/v0/romfs/romfs.bin
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json

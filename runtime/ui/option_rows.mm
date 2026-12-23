@@ -36,8 +36,9 @@ static bool g_held;  // the last row's left / right has been held a while (stepp
 void opt_indent(int step) { g_indent = g_indent + step < 0 ? 0 : g_indent + step; }
 
 static std::string g_page;  // the page being drawn (opt_begin's id)
-static int row(const char *label, const std::string &value, bool changed, const char *desc, bool upper, bool arrows,
-               bool chevron);
+enum { RW_BUTTON = 1, RW_PRIMARY = 2, RW_STATUS = 4 };  // row styles (see below)
+static int row(const char *label, const std::string &value, bool changed, const char *desc, bool upper = true,
+               bool arrows = false, bool chevron = false, int style = 0);
 bool opt_reset_page(const char *desc) {
     static double armed_at = -10;  // (the first press arms it for three seconds; the second one inside them resets)
     static std::string armed_page;
@@ -86,10 +87,11 @@ void opt_section(const char *title) {
 // One row: draws it, handles A / click and left / right while selected. Returns 2 (A / click), -1 / +1 (left / right) or 0.
 // arrows: ◀ value ▶ (a choice of several, or a stepper): left / right step it, and the arrows click too
 // chevron: a ">" on the right (opt_link)
-static int row(const char *label, const std::string &value, bool changed, const char *desc, bool upper = true,
-               bool arrows = false, bool chevron = false);
+// Row styles: a button is visibly a button (a pill around its label), the primary one is filled, and a status row is
+// read-only information (dimmer, no hover highlight) so it cannot be mistaken for something to press.
 static int row(const char *label, const std::string &value, bool changed, const char *desc, bool upper,
-               bool arrows, bool chevron) {
+               bool arrows, bool chevron, int style) {
+    const bool st_btn = (style & RW_BUTTON) != 0, st_prim = (style & RW_PRIMARY) != 0, st_status = (style & RW_STATUS) != 0;
     if (!shell_search_match(label, desc)) {  // (the search box hides rows that don't match)
         g_next_disabled = g_next_mark = g_next_warn = g_next_hl = g_next_restart = false, g_next_reason = NULL;
         return 0;
@@ -110,7 +112,7 @@ static int row(const char *label, const std::string &value, bool changed, const 
     ImVec2 p = ImGui::GetCursorScreenPos();
     const char *reason = g_next_disabled ? g_next_reason : NULL;
     bool restart = g_next_restart;
-    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * (reason ? 2.45f : 1.36f);
+    float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFontSize() * (reason ? 2.45f : 1.36f);  // (a reason: a caption line under the label, inside the row)
     ImGui::PushStyleColor(ImGuiCol_NavCursor, PAL_CLEAR_V4);  // (the row's own border shows the selection)
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
@@ -155,27 +157,35 @@ static int row(const char *label, const std::string &value, bool changed, const 
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     float r = 3 * g_scale, pad = 16 * g_scale, fs = ImGui::GetFontSize();
-    if (hl) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT_A(45), r);  // (a call-to-action row, e.g. Sponsor)
-    if (hov || foc) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), PAL_WHITE_A(14), r);
+    if (st_prim) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT_A(60), r);  // (the one next thing on the page)
+    else if (hl) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT_A(45), r);  // (a call-to-action row, e.g. Sponsor)
+    if (!st_status && (hov || foc)) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), PAL_WHITE_A(14), r);
     dl->AddLine(ImVec2(p.x, p.y + h), ImVec2(p.x + w, p.y + h), PAL_WHITE_A(15), 1);
-    if (foc) dl->AddRect(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT, r, 0, 2 * g_scale);
-    else if (mark || hl) dl->AddRect(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT_A(hl ? 200 : 130), r, 0, 1 * g_scale);
+    if (foc) dl->AddRect(p, ImVec2(p.x + w, p.y + h), st_status ? PAL_WHITE_A(70) : PAL_ACCENT, r, 0, 2 * g_scale);
+    else if (mark || hl || st_prim) dl->AddRect(p, ImVec2(p.x + w, p.y + h), PAL_ACCENT_A(st_prim ? 200 : hl ? 200 : 130), r, 0, 1 * g_scale);
     std::string t = label;
     (void)upper;  // (labels keep their case: all capitals were hard to read; section titles stay capitals)
-    float ty = reason ? p.y + fs * 0.4f : p.y + (h - fs) * 0.5f;
+    float ty = reason ? p.y + fs * 0.3f : p.y + (h - fs) * 0.5f;
     const float tag_w = restart ? ImGui::CalcTextSize("Restart").x + fs * 0.7f : 0;
     float left_edge = 1e9f;  // (where the value block starts: the Restart tag sits left of it)
-    ImU32 label_col = off ? PAL_OFF : hl ? PAL_ACCENT : PAL_TEXT;  // (greyed out: clearly dim)
+    ImU32 label_col = off ? PAL_OFF : st_status ? PAL_TEXT2 : hl ? PAL_ACCENT : PAL_TEXT;  // (greyed out / read-only: dim)
     {   // a label that would run into the value is cut short with "..." (the description shows the whole row)
         float fsz = ImGui::GetFontSize(), reserve = ImGui::CalcTextSize(value.c_str()).x + (value.empty() ? 0 : fsz);
         if (arrows && !value.empty()) reserve += fsz * 0.42f * 2 + fsz * 0.55f * 3;
         if (chevron) reserve += fsz * 0.75f;
         reserve += tag_w;
+        if (st_btn || st_prim) reserve += 0;  // (the pill hugs the label; the cut below keeps it inside)
         float room = w - 2 * pad - reserve;
         if (room > fsz && ImGui::CalcTextSize(t.c_str()).x > room) {
             while (t.size() > 1 && ImGui::CalcTextSize((t + "...").c_str()).x > room) t.pop_back();
             t += "...";
         }
+    }
+    if (st_btn || st_prim) {  // the pill that says "this is a button"
+        const float tw = ImGui::CalcTextSize(t.c_str()).x, bh = fs * 1.30f;
+        const ImVec2 b0(p.x + pad - 8 * g_scale, p.y + (h - bh) * 0.5f), b1(b0.x + tw + 16 * g_scale, b0.y + bh);
+        dl->AddRectFilled(b0, b1, foc || hov ? PAL_ACCENT_A(80) : PAL_ACCENT_A(40), 7 * g_scale);
+        dl->AddRect(b0, b1, foc ? PAL_ACCENT : PAL_ACCENT_A(170), 7 * g_scale, 0, (foc ? 1.6f : 1.0f) * g_scale);
     }
     dl->AddText(ImVec2(p.x + pad, ty), label_col, t.c_str());
     float right = p.x + w - pad;  // (the value's right edge)
@@ -264,7 +274,16 @@ bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const
     return true;
 }
 
-bool opt_button(const char *label, const char *desc) { return row(label, "", false, desc) == 2; }
+bool opt_button(const char *label, const char *desc) { return row(label, "", false, desc, true, false, false, RW_BUTTON) == 2; }
+bool opt_button_value(const char *label, const char *value, const char *desc) {
+    return row(label, value ? value : "", false, desc, true, false, false, RW_BUTTON) == 2;
+}
+bool opt_primary_button(const char *label, const char *desc) {
+    return row(label, "", false, desc, true, false, false, RW_PRIMARY | RW_BUTTON) == 2;
+}
+void opt_status(const char *label, const char *value, const char *desc) {
+    row(label, value ? value : "", false, desc, true, false, false, RW_STATUS);
+}
 
 bool opt_action(const char *label, const char *value, const char *desc, bool upper, bool changed) {
     return row(label, value ? value : "", changed, desc, upper) == 2;

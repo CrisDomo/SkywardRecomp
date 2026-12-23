@@ -1,15 +1,17 @@
-// The "Install FSR 4" row (Linux x86-64): downloads AMD's FSR 4 as the native library the renderer dlopens, from this
-// project's release (runtime/ui/fsr_install.h), checks it and installs it in <data folder>/fsr/ - no restart. AMD ships
-// FSR 4's Vulkan upscaler as a Windows DLL only; the release CI builds the native .so from AMD's own SDK DLL with the
-// MIT-licensed fsr4up-vk (tools/build_fsr_native.sh). The app carries none of it until the player asks.
+// The "Install" rows under AMD FSR and NVIDIA DLSS (Windows and Linux, x86-64): the app ships neither vendor's files,
+// the player downloads them here, into the data folder. They are checked before they are moved into place, and a failed
+// download touches nothing that is installed. The rows live in the shared Video page, so the start screen's Settings and
+// the in-game menu show them alike.
 //
-// Like the in-game updater (launcher.mm): HTTPS to this repo's releases only (mods_http_download, update_asset_url_ok),
-// the file checked against the release's SHA256SUMS before it is moved into place, and a failed download touches
-// nothing that is installed. The row lives in the shared Video page, so the start screen's Settings and the in-game menu
-// show it alike. LARECOMP_FSR_LOCAL_DIR=<folder> (test) installs from the asset and SHA256SUMS in that folder instead.
+// - FSR 3.1 / 4 on Windows, DLSS / DLAA / Frame Generation on Windows and Linux: AMD's and NVIDIA's own files from their
+//   GitHub repositories, each pinned by address and SHA-256 (fsr_install.h vendor_files).
+// - FSR 4 on Linux: AMD ships FSR 4's Vulkan upscaler as a Windows DLL only; the release CI builds the native .so from
+//   AMD's own SDK DLL with the MIT-licensed fsr4up-vk (tools/build_fsr_native.sh). Like the in-game updater
+//   (launcher.mm): HTTPS to this repo's releases only, checked against the release's SHA256SUMS.
+//   LARECOMP_FSR_LOCAL_DIR=<folder> (test) installs from the asset and SHA256SUMS in that folder instead.
 #include "fsr_install.h"
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
 #include <atomic>
 #include <pthread.h>
 #include <stdio.h>
@@ -29,12 +31,24 @@ extern "C" {
 #include "option_rows.h"
 
 extern "C" bool vk_fsr_recheck(void);  // runtime/nvn/vulkan/exec.c: probe again, publish to the capability table
+extern "C" bool dlss_runtime_found(void);  // runtime/nvn/vulkan/dlss.c: DLSS's runtime is in a folder NGX looks in
+
+#ifdef _WIN32
+static const int k_platform = UP_WIN_X64;
+#else
+static const int k_platform = UP_LINUX_X64;
+#endif
 
 enum { FI_IDLE, FI_DOWNLOADING, FI_VERIFYING, FI_DONE, FI_FAILED };
-static std::atomic<int> g_state{FI_IDLE};
-static std::atomic<double> g_frac{-1};
+struct Job {
+    std::atomic<int> state{FI_IDLE};
+    std::atomic<double> frac{-1};
+    std::string err;  // (g_lock) why the last install failed: plain words for the row
+    uint64_t before = 0, total = 0;  // (the install thread's: the bytes of the files already fetched, of all of them)
+};
+static Job g_job[N_VENDOR];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::string g_err;  // (g_lock) why the last install failed: plain words for the row
+static const char *const k_names[N_VENDOR] = {"FSR", "DLSS"};
 
 static bool path_exists(const std::string &p) {
     struct stat st;
@@ -80,33 +94,97 @@ static bool copy_file(const std::string &src, const std::string &dst) {
 }
 
 extern "C" {
-static bool download_progress(uint64_t done, uint64_t total, void *) {
-    if (total) g_frac = (double)done / (double)total;
+static bool download_progress(uint64_t done, uint64_t total, void *user) {
+    Job *j = (Job *)user;
+    if (j->total) total = j->total, done += j->before;
+    if (total) j->frac = (double)done / (double)total;
     return true;
 }
 }
 
-static void *install_thread(void *) {
-    auto fail = [](const std::string &msg) -> void * {
-        plat_remove_tree((std::string(rt_data_root()) + "/cache/fsr").c_str());  // (a failed download is not kept)
-        pthread_mutex_lock(&g_lock);
-        g_err = msg;
-        pthread_mutex_unlock(&g_lock);
-        g_state = FI_FAILED;
-        fprintf(stderr, "[launcher] fsr: %s\n", msg.c_str());
-        return NULL;
-    };
+static void *failed(int engine, const std::string &msg) {
+    plat_remove_tree((std::string(rt_data_root()) + "/cache/" + k_names[engine]).c_str());  // (a failed download is not kept)
+    pthread_mutex_lock(&g_lock);
+    g_job[engine].err = msg;
+    pthread_mutex_unlock(&g_lock);
+    g_job[engine].state = FI_FAILED;
+    fprintf(stderr, "[launcher] %s install: %s\n", k_names[engine], msg.c_str());
+    return NULL;
+}
+
+// Over an existing file too (Windows' rename won't), and from another file system (a copy beside it, then the rename).
+static bool move_into_place(const std::string &from, const std::string &to) {
+#ifndef _WIN32
+    chmod(from.c_str(), 0755);
+    if (rename(from.c_str(), to.c_str()) == 0) return true;
+#else
+    remove(to.c_str());
+    if (rename(from.c_str(), to.c_str()) == 0) return true;
+#endif
+    const std::string part = to + ".part";
+    bool ok = copy_file(from, part);
+#ifndef _WIN32
+    ok = ok && chmod(part.c_str(), 0755) == 0;
+#endif
+    if (ok) remove(to.c_str()), ok = rename(part.c_str(), to.c_str()) == 0;
+    if (!ok) remove(part.c_str());
+    return ok;
+}
+
+// A fresh download folder and the destination, both under the data folder.
+static bool make_dirs(int engine, std::string *stage, std::string *dest) {
     const std::string data = rt_data_root();
-    const std::string stage = data + "/cache/fsr", dest_dir = data + "/" FSR_NATIVE_DIR;
-    plat_remove_tree(stage.c_str());
+    *stage = data + "/cache/" + k_names[engine];
+    *dest = *vendor_dir(engine) ? data + "/" + vendor_dir(engine) : data;
+    plat_remove_tree(stage->c_str());
     mkdir((data + "/cache").c_str(), 0755);
-    if (mkdir(stage.c_str(), 0755) != 0 && !path_exists(stage))
-        return fail("Couldn't create the download folder in the data folder. Nothing was installed.");
-    if (mkdir(dest_dir.c_str(), 0755) != 0 && !path_exists(dest_dir))
-        return fail("Couldn't create the fsr folder in the data folder. Nothing was installed.");
+    return (mkdir(stage->c_str(), 0755) == 0 || path_exists(*stage)) && (mkdir(dest->c_str(), 0755) == 0 || path_exists(*dest));
+}
+
+// AMD's / NVIDIA's own files: every one downloaded and checked first, then moved into place.
+static void *install_vendor(int engine) {
+    Job &j = g_job[engine];
+    int n = 0;
+    const VendorFile *files = vendor_files(engine, k_platform, &n);
+    std::string stage, dest;
+    if (!make_dirs(engine, &stage, &dest)) return failed(engine, "Couldn't create the folders in the data folder. Nothing was installed.");
+    j.before = 0, j.total = 0;
+    for (int i = 0; i < n; i++) j.total += files[i].size;
+    for (int i = 0; i < n; i++) {
+        const std::string dl = stage + "/" + files[i].name;
+        ModsHttpOpts opts;
+        mods_http_defaults(&opts);
+        opts.max_bytes = files[i].size;
+        opts.expect_size = files[i].size;
+        opts.progress = download_progress;
+        opts.user = &j;
+        char err[256] = "";
+        fprintf(stderr, "[launcher] %s install: downloading %s\n", k_names[engine], files[i].url);
+        if (!mods_http_download(files[i].url, dl.c_str(), &opts, err, sizeof err))
+            return failed(engine, std::string(err[0] ? err : "The download failed") + " (" + files[i].name + "). Nothing was installed.");
+        if (file_sha256(dl) != files[i].sha256)
+            return failed(engine, std::string(files[i].name) + " didn't match its checksum. Nothing was installed.");
+        j.before += files[i].size;
+    }
+    j.state = FI_VERIFYING;
+    for (int i = 0; i < n; i++)
+        if (!move_into_place(stage + "/" + files[i].name, dest + "/" + files[i].name))
+            return failed(engine, std::string("Couldn't put ") + files[i].name + " in the data folder.");
+    plat_remove_tree(stage.c_str());
+    fprintf(stderr, "[launcher] %s install: installed in %s\n", k_names[engine], dest.c_str());
+    j.state = FI_DONE;
+    return NULL;
+}
+
+// FSR 4 for Linux: the native library from this project's release.
+static void *install_fsr_native(void) {
+    Job &j = g_job[VENDOR_FSR];
+    auto fail = [](const std::string &msg) -> void * { return failed(VENDOR_FSR, msg); };
+    std::string stage, dest_dir;
+    if (!make_dirs(VENDOR_FSR, &stage, &dest_dir))
+        return fail("Couldn't create the folders in the data folder. Nothing was installed.");
     const std::string dl = stage + "/" FSR_NATIVE_ASSET, sums = stage + "/" FSR_NATIVE_SUMS;
-    g_frac = -1;
-    g_state = FI_DOWNLOADING;
+    j.before = 0, j.total = 0;
     const char *local = getenv("LARECOMP_FSR_LOCAL_DIR");
     if (local && *local) {  // (test) the files from a folder
         fprintf(stderr, "[launcher] fsr: installing from %s (LARECOMP_FSR_LOCAL_DIR)\n", local);
@@ -124,15 +202,24 @@ static void *install_thread(void *) {
             if (!mods_http_download(sums_url.c_str(), sums.c_str(), &opts, err, sizeof err))
                 return fail("FSR 4 isn't available to download for this version yet. Nothing was installed.");
         }
+        std::string have_want;  // (an older version of the app put this same file here: 70 MB not fetched again)
+        if (update_sha256sums_lookup(read_file(sums, 1u << 20), FSR_NATIVE_ASSET, &have_want) &&
+            file_sha256(dest_dir + "/" FSR_NATIVE_FILE) == have_want) {
+            fprintf(stderr, "[launcher] fsr: %s/" FSR_NATIVE_FILE " is this release's file already\n", dest_dir.c_str());
+            plat_remove_tree(stage.c_str());
+            j.state = FI_DONE;
+            return NULL;
+        }
         ModsHttpOpts opts;
         mods_http_defaults(&opts);
         opts.max_bytes = 400ull << 20;  // (about 70 MB; a response far past that is not this file)
         opts.progress = download_progress;
+        opts.user = &j;
         char err[256] = "";
         if (!mods_http_download(asset_url.c_str(), dl.c_str(), &opts, err, sizeof err))
             return fail(err[0] ? err : "The FSR 4 download failed. Nothing was installed.");
     }
-    g_state = FI_VERIFYING;
+    j.state = FI_VERIFYING;
     std::string want;
     if (!update_sha256sums_lookup(read_file(sums, 1u << 20), FSR_NATIVE_ASSET, &want))
         return fail("The checksum list has no entry for FSR 4. Nothing was installed.");
@@ -144,93 +231,117 @@ static void *install_thread(void *) {
         if (!fsr_looks_like_x64_so(head, n)) return fail("The downloaded FSR 4 isn't a Linux x86-64 library. Nothing was installed.");
     } else
         return fail("Couldn't read the downloaded FSR 4. Nothing was installed.");
-    chmod(dl.c_str(), 0755);
-    const std::string final_path = dest_dir + "/" FSR_NATIVE_FILE;
-    if (rename(dl.c_str(), final_path.c_str()) != 0) {  // (another file system: copy beside, then rename)
-        const std::string part = final_path + ".part";
-        if (!copy_file(dl, part) || chmod(part.c_str(), 0755) != 0 || rename(part.c_str(), final_path.c_str()) != 0) {
-            remove(part.c_str());
-            return fail("Couldn't put FSR 4 in the fsr folder of the data folder. Nothing was installed.");
-        }
-    }
+    if (!move_into_place(dl, dest_dir + "/" FSR_NATIVE_FILE))
+        return fail("Couldn't put FSR 4 in the fsr folder of the data folder. Nothing was installed.");
     plat_remove_tree(stage.c_str());
-    fprintf(stderr, "[launcher] fsr: installed %s\n", final_path.c_str());
-    g_state = FI_DONE;
+    fprintf(stderr, "[launcher] fsr: installed %s/" FSR_NATIVE_FILE "\n", dest_dir.c_str());
+    j.state = FI_DONE;
     return NULL;
 }
 
-static void start_install(void) {
-    g_state = FI_DOWNLOADING;
-    g_frac = -1;
-    pthread_t t;
-    if (pthread_create(&t, NULL, install_thread, NULL) == 0) pthread_detach(t);
-    else {
-        pthread_mutex_lock(&g_lock);
-        g_err = "Couldn't start the download.";
-        pthread_mutex_unlock(&g_lock);
-        g_state = FI_FAILED;
-    }
+static void *install_thread(void *arg) {
+    const int engine = (int)(intptr_t)arg;
+    if (engine == VENDOR_FSR && k_platform == UP_LINUX_X64) return install_fsr_native();
+    return install_vendor(engine);
 }
 
-// The thread finished: the renderer probes the library now, on this (the UI) thread. Returns the state to act on.
-static int settle(void) {
-    int st = g_state.load();
-    if (st != FI_DONE) return st;
+static void start_install(int engine) {
+    Job &j = g_job[engine];
+    j.state = FI_DOWNLOADING;
+    j.frac = -1;
+    pthread_t t;
+    if (pthread_create(&t, NULL, install_thread, (void *)(intptr_t)engine) == 0) pthread_detach(t);
+    else failed(engine, "Couldn't start the download.");
+}
+
+// The FSR thread finished: the renderer probes the library now, on this (the UI) thread. DLSS stays "done": NVIDIA's
+// NGX starts with the game. Returns the state to act on.
+static int settle(int engine) {
+    int st = g_job[engine].state.load();
+    if (st != FI_DONE || engine != VENDOR_FSR) return st;
     bool ok = vk_fsr_recheck();
-    fprintf(stderr, "[launcher] fsr: %s\n", ok ? "loaded, FSR 4 is available" : "installed, but it didn't load here");
+    fprintf(stderr, "[launcher] fsr: %s\n", ok ? "loaded, FSR is available" : "installed, but it didn't load here");
     if (ok) {
-        g_state = FI_IDLE;
+        g_job[engine].state = FI_IDLE;
         return FI_IDLE;
     }
-    pthread_mutex_lock(&g_lock);
-    g_err = "Installed, but it didn't load on this system. The log says why.";
-    pthread_mutex_unlock(&g_lock);
-    g_state = FI_FAILED;
+    failed(engine, "Installed, but it didn't load on this system. The log says why.");
     return FI_FAILED;
 }
 
 // Every start screen frame (launcher.mm): a finished install is settled even with the page closed. LARECOMP_FSR_INSTALL=1
-// (test) installs once at the first frame, as if the row had been pressed.
+// / LARECOMP_DLSS_INSTALL=1 (test) install once at the first frame, as if the row had been pressed (DLSS on any GPU).
 extern "C" void fsr_install_poll(void) {
-    if (!fsr_install_platform_ok(UP_LINUX_X64)) return;
     static bool asked;
     if (!asked) {
         asked = true;
         const char *e = getenv("LARECOMP_FSR_INSTALL");
-        if (e && *e && atoi(e) && g_state == FI_IDLE && !gpu_caps_available(GPU_ENGINE_FSR) &&
+        if (e && *e && atoi(e) && g_job[VENDOR_FSR].state == FI_IDLE && !gpu_caps_available(GPU_ENGINE_FSR) &&
             gpu_caps_why(GPU_ENGINE_FSR) == GPU_WHY_NO_RUNTIME)
-            start_install();
+            start_install(VENDOR_FSR);
+        const char *d = getenv("LARECOMP_DLSS_INSTALL");
+        if (d && *d && atoi(d) && g_job[VENDOR_DLSS].state == FI_IDLE) start_install(VENDOR_DLSS);
     }
-    settle();
+    settle(VENDOR_FSR);
 }
 
-// Where the page draws its upscaler rows (menu.mm): nothing unless FSR's library is the one thing missing.
-extern "C" void fsr_install_menu_row(void) {
-    if (!fsr_install_platform_ok(UP_LINUX_X64)) return;
-    int st = settle();
-    if (gpu_caps_available(GPU_ENGINE_FSR) || gpu_caps_why(GPU_ENGINE_FSR) != GPU_WHY_NO_RUNTIME) return;
-    char value[64], desc[640];
-    snprintf(desc, sizeof desc,
-             "AMD ships FSR 4 for Windows only. This downloads a Linux build of it (about 70 MB, made from AMD's own SDK "
-             "file and checked against the release's SHA256SUMS) into your data folder; no restart needed.");
+// One "Install" row: the button, then the progress, then (failed) why and a retry.
+static void install_row(int engine, const char *label, const char *desc) {
+    Job &j = g_job[engine];
+    int st = j.state.load();
+    char value[64];
     if (st == FI_DOWNLOADING || st == FI_VERIFYING) {
-        double f = g_frac.load();
+        double f = j.frac.load();
         if (st == FI_VERIFYING) snprintf(value, sizeof value, "Checking...");
         else if (f >= 0) snprintf(value, sizeof value, "Downloading %d%%", (int)(f * 100));
         else snprintf(value, sizeof value, "Downloading...");
-        opt_action("Install FSR 4", value, desc);
+        opt_action(label, value, desc);
+        return;
+    }
+    if (st == FI_DONE) {  // (DLSS only: FSR's row is gone once it loaded)
+        opt_restart_next();
+        opt_action(label, "Installed: restart", "Installed. Close SkywardRecomp and open it again, then turn NVIDIA DLSS on.");
         return;
     }
     if (st == FI_FAILED) {
         pthread_mutex_lock(&g_lock);
-        std::string err = g_err;
+        std::string err = j.err;
         pthread_mutex_unlock(&g_lock);
         static char full[900];
         snprintf(full, sizeof full, "%s\n\n%s", err.c_str(), desc);
         opt_warn_next();
-        if (opt_action("Install FSR 4", "Retry", full)) start_install();
+        if (opt_action(label, "Retry", full)) start_install(engine);
         return;
     }
-    if (opt_action("Install FSR 4", "Install", desc)) start_install();
+    if (opt_action(label, "Install", desc)) start_install(engine);
+}
+
+// Where the page draws its upscaler rows (menu.mm): nothing unless FSR's library is the one thing missing.
+extern "C" void fsr_install_menu_row(void) {
+    settle(VENDOR_FSR);
+    if (gpu_caps_available(GPU_ENGINE_FSR) || gpu_caps_why(GPU_ENGINE_FSR) != GPU_WHY_NO_RUNTIME) return;
+#ifdef _WIN32
+    install_row(VENDOR_FSR, "Install FSR 3.1 / 4",
+                "Downloads AMD's own signed FSR files (about 35 MB) from AMD's GitHub into your data folder, checked "
+                "against fixed checksums, under AMD's license. No restart needed.");
+#else
+    install_row(VENDOR_FSR, "Install FSR 4",
+                "AMD ships FSR 4 for Windows only. This downloads a Linux build of it (about 70 MB, made from AMD's own SDK "
+                "file and checked against the release's SHA256SUMS) into your data folder; no restart needed.");
+#endif
+}
+
+// DLSS: only where it could run (an NVIDIA GPU, a build with NGX) and its runtime is in none of NGX's folders.
+extern "C" void dlss_install_menu_row(void) {
+    static int found = -1;
+    if (g_job[VENDOR_DLSS].state == FI_IDLE) {
+        GpuWhy why = gpu_caps_why(GPU_ENGINE_DLSS);
+        if (gpu_caps_available(GPU_ENGINE_DLSS) || (why != GPU_WHY_NO_RUNTIME && why != GPU_WHY_STARTS_AT_LAUNCH)) return;
+        if (found < 0) found = dlss_runtime_found();
+        if (found) return;
+    }
+    install_row(VENDOR_DLSS, "Install DLSS / DLAA",
+                "Downloads NVIDIA's own DLSS and Frame Generation files (about 65 MB) from NVIDIA's GitHub into your data "
+                "folder, checked against fixed checksums, under NVIDIA's license. Restart afterwards.");
 }
 #endif

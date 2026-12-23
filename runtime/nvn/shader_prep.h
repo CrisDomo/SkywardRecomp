@@ -42,7 +42,7 @@ typedef struct {
     uint8_t logic_op;        // NVN color-state logic op (3: COPY, 7: OR)
     uint8_t a2c;             // alpha to coverage
     uint8_t topo;            // primitive class: 0 points, 1 lines, 2 triangles
-    uint8_t poly_fill;       // filled polygons (0: lines)
+    uint8_t poly_fill;       // 1: filled polygons (else lines); + 2: depth clamp (a value outside the range is kept, not clipped)
     uint32_t local[3];       // compute: local size
     uint16_t wide_k;         // Vulkan ultrawide: the vertex key's wide_k (exec.c draw_; 0: off), " w=" when set
 } ShaderRec;

@@ -1,0 +1,13 @@
+[package]
+name = "skyward-lift"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+skyward-a64 = { path = "../a64" }
+skyward-cfg = { path = "../cfg" }
+skyward-image = { path = "../image" }
+skyward-mir = { path = "../mir" }
+skyward-passes = { path = "../passes" }
+skyward-sem = { path = "../sem" }
+skyward-llvm = { path = "../llvm" }

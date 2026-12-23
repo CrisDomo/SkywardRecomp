@@ -1,4 +1,4 @@
-// Runner for tools/test_reshade_fx.py: scan and stage against a synthetic data root (no game or pack files).
+// Runner for builder/crates/repotests/tests/reshade_fx.rs: scan and stage against a synthetic data root (no game or pack files).
 #include "reshade_import.h"
 
 #include <stdio.h>

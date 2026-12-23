@@ -20,7 +20,7 @@ typedef enum {
 const char *dlss_why_text(DlssWhy why);
 
 // The reason once NGX is running: its NeedsUpdatedDriver and Available answers, and how many folders hold the runtime.
-// DLSS_OK means NGX says yes (the caller still has to allocate its parameters). Pure: tools/test_gpu_caps.py.
+// DLSS_OK means NGX says yes (the caller still has to allocate its parameters). Pure: builder/crates/repotests/tests/source_rules.rs.
 DlssWhy dlss_why_of_caps(bool needs_driver, bool available, int folders_with_runtime);
 
 // The runtime file name NGX loads on this OS.

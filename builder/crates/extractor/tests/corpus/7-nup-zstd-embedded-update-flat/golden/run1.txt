@@ -1,0 +1,17 @@
+exit 0
+stdout Base game: both.nup (NUP)
+stdout   ExeFS 1.0.1: main, sdk, rtld match
+stdout Writing the RomFS: 5 files, 11128 bytes
+stdout OK: ExeFS and RomFS verified for Skyward Sword HD 1.0.1 (01002DA013484000)
+file 9b0ccee24ad83fb044b051a7cfced18abca727869e0edf2cbdc37d39a6a155f5 extracted/exefs/main
+file 1b8117a999cfa13f81dad7f62a10cd9930aacfefa3f784f8cee131640c0c93bd extracted/exefs/main.npdm
+file 618a5eaaf6ef20413869b2c88f443a2aea094b8f75b30837d56ce364117c5fd2 extracted/exefs/rtld
+file a1749047187c7af796dac2eed0454c544303994e92000903ed8884e6aba63f23 extracted/exefs/sdk
+file ec0ab79aabc1b6bd161bc262359344d4a84436e078524b3fc09181c3c424f2a6 extracted/extraction-manifest.json
+file f5ddb39412a9924f220f6c16749f0ca53083cf2aa56c4e4ca3d8994141bee964 extracted/romfs/region_common/a.bin
+file e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 extracted/romfs/region_common/empty.bin
+file 11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437 extracted/romfs/region_common/new.bin
+file 4345361085c730756d843f13849c50a996fe2f1fac3a7ac05fb063bb743a423e extracted/romfs/region_common/sub/b.bin
+file 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 extracted/romfs/top.txt
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json
+data 7226c14f358b26ef954962a63be6f14f227a0c5fa0af8a1cc428081c05682ffe expected-v1.0.1.json

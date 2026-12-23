@@ -19,8 +19,14 @@ bool opt_slider(const char *label, float *v, float lo, float hi, float step, flo
 // (if given) is shown for lo instead (e.g. "Any")
 bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc,
              const char *lo_name = NULL);
-// an action: true when activated
+// an action: true when activated. A button is drawn as a button (a pill around its label), so a page's actions no longer
+// look like its read-only rows; opt_button_value carries a value on the right (e.g. "Install")
 bool opt_button(const char *label, const char *desc);
+bool opt_button_value(const char *label, const char *value, const char *desc);
+// the one next thing on a page: the same pill in a filled accent row
+bool opt_primary_button(const char *label, const char *desc);
+// read-only information (a status, a value): dimmer and without the hover highlight, so it does not read as clickable
+void opt_status(const char *label, const char *value, const char *desc);
 // an action / item row with a value on the right (upper: the label in capitals, as option rows; false: as written,
 // e.g. a seed name); true when activated
 bool opt_action(const char *label, const char *value, const char *desc, bool upper = true, bool changed = false);

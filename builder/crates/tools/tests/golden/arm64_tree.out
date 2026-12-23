@@ -1,0 +1,39 @@
+ARM64 PACKAGE ARCHITECTURE AUDIT
+
+ARM64:
+  app.exe (PE32+ machine=0xaa64)
+  sub/deeper/arm.Exe (PE32+ machine=0xaa64)
+
+ARM64EC:
+  sub/ec.dll (PE32+ machine=0xa641)
+
+invalid:
+  badmagic.dll (bad optional magic 0x30b)
+  huge_lfanew.dll (bad e_lfanew)
+  past_eof.dll (no PE signature)
+  short.exe (no MZ)
+  zero_lfanew.exe (bad e_lfanew)
+  a_dir/text.exe (no MZ)
+
+unknown:
+  sub/deeper/weird.dll (PE32+ machine=0x1234)
+
+x64:
+  Z/x64.DLL (PE32+ machine=0x8664)
+
+x86:
+  sub/old.exe (PE32 machine=0x014c)
+
+TOTAL: 12
+FAIL:
+  badmagic.dll -> invalid (bad optional magic 0x30b)
+  huge_lfanew.dll -> invalid (bad e_lfanew)
+  past_eof.dll -> invalid (no PE signature)
+  short.exe -> invalid (no MZ)
+  zero_lfanew.exe -> invalid (bad e_lfanew)
+  Z/x64.DLL -> x64 (PE32+ machine=0x8664)
+  a_dir/text.exe -> invalid (no MZ)
+  sub/ec.dll -> ARM64EC (PE32+ machine=0xa641)
+  sub/old.exe -> x86 (PE32 machine=0x014c)
+  sub/deeper/weird.dll -> unknown (PE32+ machine=0x1234)
+rc=1

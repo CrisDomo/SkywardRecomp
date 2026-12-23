@@ -116,17 +116,31 @@ static char g_home[1024];  // the platform's folder (where POINTER_FILE lives)
 
 static void exe_dir(char *out, size_t n) {
     out[0] = 0;
+#ifdef __ANDROID__
+    char *pref = SDL_GetPrefPath("Ramasanjaya", "SkywardRecomp");
+    if (!pref) return;
+    snprintf(out, n, "%s", pref);
+    SDL_free(pref);
+    size_t len = strlen(out);
+    if (len && out[len - 1] == '/') out[len - 1] = 0;
+    return;
+#else
     if (!plat_exe_path(out, n)) return;
     char *s = strrchr(out, '/'), *b = strrchr(out, '\\');
     if (b > s) s = b;
     if (s) *s = 0;
+#endif
 }
 
 // The platform's data folder. LARECOMP_DATA_HOME (tests) stands in for it.
 static void default_home(char *root, size_t n) {
     const char *t = getenv("LARECOMP_DATA_HOME");
     if (t && *t) { snprintf(root, n, "%s", t); return; }
-#ifdef _WIN32
+#ifdef __ANDROID__
+    char *pref = SDL_GetPrefPath("Ramasanjaya", "SkywardRecomp");
+    if (pref) { snprintf(root, n, "%s", pref); SDL_free(pref); }
+    else snprintf(root, n, "/data/local/tmp/skywardrecomp");
+#elif defined(_WIN32)
     exe_dir(root, n);
 #elif defined(__linux__)
     // (the AppImage is read-only): $XDG_DATA_HOME/skywardrecomp, ~/.local/share/skywardrecomp by default
@@ -384,7 +398,7 @@ bool rt_resource(const char *name, const char *dev_rel, char *out, size_t n) {
         snprintf(c[3], sizeof c[3], "%s" SEP ".." SEP "%s", g_exe_dir, dev_rel);  // build/skywardrecomp -> repo root
     }
     for (int i = 0; i < 4; i++)
-        if (c[i][0] && exists(c[i])) return (size_t)snprintf(out, n, "%s", c[i]) < n;  // (as is: a venv python must stay a link)
+        if (c[i][0] && exists(c[i])) return (size_t)snprintf(out, n, "%s", c[i]) < n;  // (as is: a symlinked resource must stay a link)
     return false;
 }
 

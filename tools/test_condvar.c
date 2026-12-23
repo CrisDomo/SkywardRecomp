@@ -13,7 +13,7 @@ void hotsample_thread(uintptr_t handle) { (void)handle; }  // (the sampler is ru
 
 // Unused platform/IPC entry points from the included kernel translation unit.
 // Abort if a test accidentally leaves the synchronization code under test.
-Module g_modules[4];
+Module g_modules[6];
 int g_nmodules;
 uint32_t vi_vsync_handle(void) { abort(); }
 void rt_fatal_trace(void) { abort(); }

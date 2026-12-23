@@ -1,6 +1,6 @@
 // Movie audio: GetTrackConfiguration reports the codec's mime, and every FFmpeg sample format the decoders give
 // (FLTP, FLT, S16, S16P, S32P, ...) comes out as non-silent interleaved s16. argv[1] is a directory holding
-// vorbis.webm and opus.webm (a 440 Hz sine at 1/8 scale each, made by tools/test_movie_audio.py with ffmpeg, no game files).
+// vorbis.webm and opus.webm (a 440 Hz sine at 1/8 scale each, made by builder/crates/repotests/tests/native_tests.rs with ffmpeg, no game files).
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>

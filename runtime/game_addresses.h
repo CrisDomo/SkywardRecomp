@@ -58,7 +58,7 @@ GameRomfsCheck *game_romfs_check_begin(const GameVersion *v);
 bool game_romfs_check_file(GameRomfsCheck *c, const char *rel, uint64_t size);
 // How many of this version's files weren't passed (missing, or changed: another size); frees c.
 int game_romfs_check_end(GameRomfsCheck *c);
-// The table's hash of a file (tools/romfs_files.py hashes the same way).
+// The table's hash of a file (skytools romfs-files hashes the same way).
 uint64_t game_romfs_hash(const char *rel, uint64_t size);
 // Some copies also have the game code's six files (exefs: main, main.npdm, rtld, sdk, subsdk0, subsdk1) at the romfs
 // root, each the same file as in exefs (issue #389: 3842 files). Nothing reads them there, so the checks skip them.

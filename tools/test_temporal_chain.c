@@ -1,5 +1,5 @@
 // The temporal chain around a fake engine: history reset, restart and the jitter fed to an engine. No game, no window.
-// Build + run: tools/test_temporal_chain.py.
+// Build + run: builder/crates/repotests/tests/ctests.rs.
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>

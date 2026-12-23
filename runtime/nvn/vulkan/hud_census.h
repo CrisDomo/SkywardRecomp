@@ -1,6 +1,6 @@
 // HUD/scene boundary census (LARECOMP_HUD_CENSUS=1; Experiment B of the graphics vendor parity plan).
 // Pure C, no Vulkan and no game files: the renderer feeds the pipeline keys of the draws between the last world draw
-// (motion_capture) and the present; tools/test_hud_census.py compiles the classifier against tools/test_hud_census.c.
+// (motion_capture) and the present; builder/crates/repotests/tests/ctests.rs compiles the classifier against tools/test_hud_census.c.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

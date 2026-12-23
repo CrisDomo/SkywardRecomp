@@ -1,10 +1,12 @@
-// What glibc before 2.38 lacks (included via runtime/platform.h on Linux only): the AppImage is built against
+// glibc compatibility for the Linux AppImage (runtime/platform.h also includes this on Android, where Bionic
+// provides these functions). The AppImage is built against
 // Ubuntu 22.04's glibc 2.35 (no strlcpy / strlcat until 2.38, no arc4random until 2.36).
 #pragma once
 #include <stdint.h>
 #include <string.h>
 #include <sys/random.h>
 
+#if defined(__GLIBC__)
 #if !__GLIBC_PREREQ(2, 38)
 static inline size_t strlcpy(char *d, const char *s, size_t n) {
     size_t len = strlen(s);
@@ -21,7 +23,9 @@ static inline size_t strlcat(char *d, const char *s, size_t n) {
     return dl + strlcpy(d + dl, s, n - dl);
 }
 #endif
+#endif  // __GLIBC__
 
+#if defined(__GLIBC__)
 #if !__GLIBC_PREREQ(2, 36)
 static inline uint32_t arc4random(void) {
     uint32_t v = 0;
@@ -35,3 +39,4 @@ static inline uint32_t arc4random_uniform(uint32_t n) {
     return r % n;
 }
 #endif
+#endif  // __GLIBC__

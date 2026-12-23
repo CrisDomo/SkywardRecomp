@@ -1,0 +1,8 @@
+    0 x1    h1 rt ↯tgt                   count 12
+    1 x1    h1 rt good                   count 2
+    2 x1    h1 rt ?                      count 8
+    3 x1    [fshash] rt ?                      count 99999999999999999999
+    4 x1    [fshash] rt a                      count 0
+    5 x2    [fshash] rt ?                      count 0
+    7 x1    [fshash] rt é                      count 1
+    8 x1    [fshash] rt a                      count 0

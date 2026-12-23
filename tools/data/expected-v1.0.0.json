@@ -1,5 +1,5 @@
 {
-  "_comment": "Hashes of what the build produces from a genuine Skyward Sword HD 1.0.0 (no game data). tools/extract.py checks every step against them; a mismatch stops the build.",
+  "_comment": "Hashes of what the build produces from a genuine Skyward Sword HD 1.0.0 (no game data). the extractor (builder/crates/extractor) checks every step against them; a mismatch stops the build.",
   "title_id": "01002DA013484000",
   "version": 0,
   "display_version": "1.0.0",

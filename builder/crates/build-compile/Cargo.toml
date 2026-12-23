@@ -1,0 +1,8 @@
+[package]
+name = "skyward-build-compile"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+skyward-lift = { path = "../lift" }
+sha2 = "0.10"

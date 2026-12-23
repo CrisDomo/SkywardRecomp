@@ -1,0 +1,19 @@
+exit 1
+stdout Base game: base.dnsp
+stdout ExeFS extracted: main.npdm, main, sdk, rtld
+stdout Extracting the RomFS (needs about the image size in free space)
+stdout IVFC level 0: 1 blocks verified
+stdout IVFC level 1: 1 blocks verified
+stdout IVFC level 2: 1 blocks verified
+stdout IVFC level 3: 1 blocks verified
+stdout IVFC level 4: 1 blocks verified
+shape dir extracted
+shape dir extracted/exefs
+shape file extracted/exefs/main
+shape file extracted/exefs/main.npdm
+shape file extracted/exefs/rtld
+shape file extracted/exefs/sdk
+shape file extracted/extraction-manifest.json
+shape dir extracted/romfs
+shape file extracted/romfs/romfs.bin
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json

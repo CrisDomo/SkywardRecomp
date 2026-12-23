@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 // Link's ten shields, in the slot order the "Equip shield" row lists them.
 enum {
@@ -26,6 +27,32 @@ enum { SS_BTN_A = 0, SS_BTN_L = 6 };
 #define SS_SKYWARD_B     0x37u
 #define SS_SKYWARD_C     0x50u
 #define SS_MOONJUMP_RISE 112.0f
+
+// A RAM cheat that writes a field of an actor (the Loftwing's charges, Link's stamina / Skyward Strike / height) goes only
+// to that actor: its first word is its class's vtable. The community codes have fixed addresses, where the actor sat while
+// the code was made; elsewhere other objects are there, and a write breaks them. Players' crashes that were these writes:
+// #56 #62 #69 (Bazaar), #41 #77 #103 (first flight), #87 (Isle of Songs), report 210232 (the Tadtones).
+// base / vtable: 0 (not known for this build, no such actor now): no write.
+static inline bool ss_actor_is(uint64_t base, uint64_t vtable) {
+    return base && vtable && *(const volatile uint64_t *)(uintptr_t)base == vtable;
+}
+
+// The Loftwing's charges, 0..3, in the bird's object. (The community code's two addresses are this field for two of the
+// places the bird can be in.)
+#define SS_BIRD_CHARGES 0x14cau
+
+// Puts `size` bytes (1, 2 or 4) at addr, unless the 8 bytes they are part of are a guest pointer: the Skyward Strike's
+// first address is the top half of one while Link plays some events. The game's threads run meanwhile, so the 8 bytes are
+// exchanged as one: a pointer stored there between the look and the write is never cut in half. false: nothing written.
+static inline bool ss_field_set(uint64_t addr, uint32_t value, unsigned size) {
+    const unsigned at = (unsigned)(addr & 7);
+    if (!addr || at + size > 8) return false;
+    uint64_t *word = (uint64_t *)(uintptr_t)(addr & ~7ull), was = __atomic_load_n(word, __ATOMIC_RELAXED);
+    if (was >= 0x7000000000ull && was < 0x7320000000ull) return false;  // (GUEST_LO..GUEST_HI, runtime/rt.h)
+    const uint64_t mask = ((1ull << size * 8) - 1) << at * 8;
+    const uint64_t now = (was & ~mask) | ((uint64_t)value << at * 8 & mask);
+    return now == was || __atomic_compare_exchange_n(word, &was, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
 
 #define SS_SPEED_MIN 1.0f
 #define SS_SPEED_MAX 2.0f

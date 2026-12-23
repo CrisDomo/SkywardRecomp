@@ -1,0 +1,30 @@
+# Pinned toolchain archives (spec §7.1). One line per archive:
+#
+#   tool <name> <version> <system> <sha256> <size> <dest> <prefix> <url...>
+#
+#   name     tool family, e.g. llvm
+#   version  pinned repack version, e.g. 19.1.7-r1 (upstream LLVM version
+#            plus this repo's repack revision; bump = new immutable release)
+#   system   exact target triple the archive serves (cache key, C5)
+#   sha256   expected archive SHA-256 — THIS FILE is the only source of
+#            expected hashes; a server-provided hash is never trusted
+#   size     expected archive size in bytes
+#   dest     directory name under the toolchain cache (single component)
+#   prefix   top-level directory inside the archive to strip on unpack
+#            (`.` strips nothing; the CI repack archives contents at root)
+#   url...   download URL(s), tried in order
+#
+# Archives are published immutably by .github/workflows/toolchain.yml
+# (never-replace rule, fsr-native precedent): a published release's bytes
+# never change, so a toolchain bump is a new release plus a PR editing
+# this file. The workflow prints ready-to-paste lines for this file in
+# its publish job / release notes; the hashes and sizes below must come
+# from that output, never be invented or copied from a download server.
+#
+# STATE: no entries yet. The first entries land in the follow-up commit
+# after the first green toolchain.yml repack (Task 12 exit gate), one
+# line per platform: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc,
+# x86_64-pc-linux-gnu, aarch64-pc-linux-gnu, aarch64-apple-darwin,
+# x86_64-apple-darwin. Until then `skywardgen toolchain ensure` fails
+# cleanly with "no toolchain in the manifest for target ..." — there is
+# deliberately no fallback to a system clang (§7.3).

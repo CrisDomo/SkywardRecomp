@@ -1,4 +1,4 @@
-// Save data backups (runtime/save_backup.c), driven by tools/test_save_backup.py:
+// Save data backups (runtime/save_backup.c), driven by builder/crates/repotests/tests/data_tests.rs:
 //   test_save_backup <root> create | auto | list | restore <name> | import <dir> | update <version>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,9 +9,12 @@
 #include "platform.h"
 #include "save_backup.h"
 #include "save_emu.h"
+#include "save_mode.h"
 
 // (the platform file's crash handling, never reached here)
 void rt_crash_explain(char *out, size_t n, const char *log_path) { (void)log_path; if (n) out[0] = 0; }
+bool crash_detect_say(const char *text) { (void)text; return false; }
+void crash_detect_clean_exit(void) {}
 bool rt_fault_watch(uint64_t a, uint64_t pc) { (void)a, (void)pc; return false; }
 uint64_t g_fault_lr;
 void rt_fault_report(const char *what, uint64_t a, uint64_t pc, uint64_t lr) {
@@ -53,6 +56,11 @@ int main(int argc, char **argv) {
     } else if (!strcmp(cmd, "update") && argc > 3) {
         bool ok = save_backup_on_update(root, argv[3], name, sizeof name);
         printf("UPDATE %d %s|\n", ok, name);
+    } else if (!strcmp(cmd, "set")) {
+        char lbl[96], set[400];
+        save_backup_current_set(root, lbl, sizeof lbl);
+        save_mode_set(root, set, sizeof set);
+        printf("SET %s|%s|%d\n", set, lbl, (int)save_backup_current_rando(root));
     } else if (!strcmp(cmd, "auto")) {
         bool ok = save_backup_auto(root, name, sizeof name);
         printf("AUTO %d %s|\n", ok, name);

@@ -1,0 +1,22 @@
+exit 0
+stdout Base game: base.dnsp
+stdout ExeFS extracted: main.npdm, main, sdk, rtld
+stdout   no expected hashes for this base game yet; measuring this dump
+stdout Extracting the RomFS (needs about the image size in free space)
+stdout IVFC level 0: 1 blocks verified
+stdout IVFC level 1: 1 blocks verified
+stdout IVFC level 2: 1 blocks verified
+stdout IVFC level 3: 1 blocks verified
+stdout IVFC level 4: 1 blocks verified
+stdout IVFC level 5: 2 blocks verified
+stdout {"status": "pass", "file_count": 3, "size": 5280, "sha256": "78fa5af427694e8c7f19b109590cc9b2193972063f1fb20374c5aeee9e4f9a72"}
+stdout expected-v1.0.0.json: written from this dump (ExeFS: 4 files, RomFS 5280 bytes)
+stdout OK: ExeFS and RomFS verified for Skyward Sword HD 1.0.0 (01002DA013484000)
+file bfc037cc674cddfe4d3a2b97a2f1a12df5ec93452428911b16037c9a28c29514 extracted/exefs/main
+file 84dd4775df7db0362a708dc7e1a0e4a84566978c0a9fcab5d5b9d232fd933fd4 extracted/exefs/main.npdm
+file cd7f31da0772aba7b1e2d6e4b9dc15308ac29535c9434a6a82c3f8ed6c4f6a2e extracted/exefs/rtld
+file 59e80942aa9f21157e3973fe72624183a31b860f1c5ffa1352121a1f2e2152e5 extracted/exefs/sdk
+file 2ace4f3dd97e56f20f09b380b6929e84e57c5f2065d13c0a216011d93ce7afb9 extracted/extraction-manifest.json
+file 4490471e2f80aa82b411f5098dc64e9c5fd47e332ed24fc4af72889a3610f208 extracted/index.json
+file 78fa5af427694e8c7f19b109590cc9b2193972063f1fb20374c5aeee9e4f9a72 extracted/romfs.bin
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json

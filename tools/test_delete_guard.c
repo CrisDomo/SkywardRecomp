@@ -1,6 +1,6 @@
 // Game-files delete guard (runtime/paths.c rt_remove_game_file(s), plat_remove_tree): the start screen's "Delete the
 // game files" never deletes through a symlink / junction, nor anything outside <data root>/extracted, and a plain
-// setup still deletes its own files. Scratch folders only: tools/test_delete_guard.py <empty scratch dir>.
+// setup still deletes its own files. Scratch folders only: builder/crates/repotests/tests/native_tests.rs <empty scratch dir>.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +16,8 @@
 
 // (the platform file's crash handling, never reached here)
 void rt_crash_explain(char *out, size_t n, const char *log_path) { (void)log_path; if (n) out[0] = 0; }
+bool crash_detect_say(const char *text) { (void)text; return false; }
+void crash_detect_clean_exit(void) {}
 bool rt_fault_watch(uint64_t a, uint64_t pc) { (void)a, (void)pc; return false; }
 uint64_t g_fault_lr;  // (dispatch.c's: the platform handler stores the faulting link register here)
 void rt_fault_report(const char *what, uint64_t a, uint64_t pc, uint64_t lr) {

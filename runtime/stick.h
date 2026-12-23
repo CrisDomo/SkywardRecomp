@@ -1,6 +1,6 @@
 // Analog stick deadzone (issue #25): the pad's raw axes (SDL units) minus a calibrated resting centre, with a radial
 // deadzone and a linear rescale past it up to an outer range, so a drifting stick rests and a worn stick still reaches
-// the full range. Pure math: tools/test_stick.c, tools/test_stick.py.
+// the full range. Pure math: tools/test_stick.c, builder/crates/repotests/tests/ctests.rs.
 #pragma once
 #include <math.h>
 #include <stdbool.h>

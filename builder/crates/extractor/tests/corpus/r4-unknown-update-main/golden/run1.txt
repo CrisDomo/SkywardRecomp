@@ -1,0 +1,7 @@
+exit 1
+stdout Base game: base.nsp
+stdout Update: update.nsp
+stdout ExeFS extracted: main.npdm, main, sdk, rtld
+shape dir extracted
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json
+data 6fbdad56055da762d823e70e36c1c97598ab9045c1014752807552e535909582 expected-v1.0.1.json

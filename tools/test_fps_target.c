@@ -1,6 +1,6 @@
-// Frame rate setting (runtime/hle/framepace.c): what SS HD's frame controller is handed (tools/patches.py
+// Frame rate setting (runtime/hle/framepace.c): what SS HD's frame controller is handed (builder/crates/sem/src/patches.rs
 // FRAME_CTRL_INTERVAL_SITE): its 10-frame average (>= 1.5: interval 2) and its timestep (1/30 s units).
-// tools/test_fps_target.py.
+// builder/crates/repotests/tests/ctests.rs.
 #include <stdio.h>
 
 #include "framepace.c"  // (the unit itself, with the few host symbols it names stubbed below)
@@ -8,9 +8,8 @@
 Settings g_settings;
 const GameAddrs *g_ga;
 volatile uint64_t g_vsync_count;
-static uint64_t t_ns = 1000000000ull, build_ns;
+static uint64_t t_ns = 1000000000ull;
 uint64_t plat_now_ns(void) { return t_ns; }
-uint64_t slow_shader_build_ns(void) { return build_ns; }
 
 static int failures;
 #define CHECK(c)                                                                                 \
@@ -54,7 +53,7 @@ int main(void) {
     t_ns += 25000000ull;  // a 25 ms frame: 0.75 of a 1/30 s step, not 0.5
     CHECK(NEAR(rt_frame_timestep(0.5f), 0.75f));
     CHECK(NEAR(rt_frame_period(16.666667f), 25.0f));
-    t_ns += 500000000ull, build_ns += 500000000ull;  // a shader stall: at most one step
+    t_ns += 500000000ull;  // a stall: at most one step
     CHECK(NEAR(rt_frame_timestep(0.5f), 1.0f));
     // the rest of the stall (14 steps) is not lost: later frames take up to a full step until the world has caught up
     // with the time that passed, so cutscenes stay with their streamed sound (SKY-40)
@@ -71,15 +70,6 @@ int main(void) {
         CHECK(NEAR(rt_frame_timestep(0.5f), 0.5f));  // caught up: back on the target's step
     }
     t_ns += 3000000000ull;  // a load (over 2 s): nothing to keep in step with, nothing carried
-    CHECK(NEAR(rt_frame_timestep(0.5f), 1.0f));
-    t_ns += 16666667ull;
-    CHECK(NEAR(rt_frame_timestep(0.5f), 0.5f));
-    // a fast area load under 2 s (no shader stall, or mostly non-shader load time): nothing carried, no speed-up
-    t_ns += 500000000ull;
-    CHECK(NEAR(rt_frame_timestep(0.5f), 1.0f));
-    t_ns += 16666667ull;
-    CHECK(NEAR(rt_frame_timestep(0.5f), 0.5f));
-    t_ns += 800000000ull, build_ns += 100000000ull;
     CHECK(NEAR(rt_frame_timestep(0.5f), 1.0f));
     t_ns += 16666667ull;
     CHECK(NEAR(rt_frame_timestep(0.5f), 0.5f));

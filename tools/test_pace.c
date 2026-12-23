@@ -1,5 +1,5 @@
 // Frame pacing (runtime/nvn/pace.c) replayed against simulated frames: no game files, no window.
-// Build + run: tools/test_pace.py (prints each case's holds and returns; exits non-zero when a case misbehaves).
+// Build + run: builder/crates/repotests/tests/native_tests.rs (prints each case's holds and returns; exits non-zero when a case misbehaves).
 // A frame: the game thread works cpu ms (twice that in the game's 30 fps mode: its second world step), the GPU
 // takes gpu ms (pipelined: the frame is ready at the later of the two), then it is shown at the next vsync (60 Hz). Held,
 // pace.c's own cadence waits out the second vsync. Time is simulated (plat_now_ns / plat_sleep_until_ns), so a case

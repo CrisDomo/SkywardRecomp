@@ -218,6 +218,10 @@ bool arch_safe_extract(const char *path, const char *staging_dir, const ZipSafeL
     return true;
 
 fail:
+    {
+        const char *lib = a ? archive_error_string(a) : NULL;
+        if (lib && strstr(lib, "dictionary size")) why = ARCH_NEEDS_UNPACKER;
+    }
     if (a) archive_read_free(a);
     plat_remove_tree(staging_dir);  // a refusal leaves nothing half-extracted
     seterr(err, err_size, why ? why : "the archive couldn't be unpacked");

@@ -1,0 +1,12 @@
+[package]
+name = "skyward-cfg"
+version = "0.1.0"
+edition = "2021"
+
+[[example]]
+name = "cfg-dump"
+path = "examples/dump.rs"
+
+[dependencies]
+skyward-image = { path = "../image" }
+skyward-a64 = { path = "../a64" }

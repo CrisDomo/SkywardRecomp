@@ -1,5 +1,5 @@
 // Temporal upscaler inputs for AMD FSR 3/4 (and DLSS later): camera jitter per frame, its phase count, the mip LOD
-// bias for a render scale, and the camera motion the reprojection uses. Pure math, no GPU or window: tools/test_temporal.py.
+// bias for a render scale, and the camera motion the reprojection uses. Pure math, no GPU or window: builder/crates/repotests/tests/ctests.rs.
 // The Vulkan backend applies the jitter only behind LARECOMP_VK_JITTER=1 (vulkan/exec.c cbuf_info), and computes the
 // motion behind LARECOMP_VK_MOTION (vulkan/exec.c motion_*). With no upscaler that accumulates frames, the jitter shimmers
 // and the motion has no consumer yet.

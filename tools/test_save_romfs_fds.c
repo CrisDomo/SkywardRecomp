@@ -18,6 +18,14 @@ static int open_fds(void) {  // descriptors open in this process
     return n;
 }
 
+#ifndef _WIN32
+static rlim_t first_free_fd(void) {  // (the limit is on the number, not the count: a parent can leave a high one open)
+    int fd = 0;
+    while (fcntl(fd, F_GETFD) != -1) fd++;
+    return (rlim_t)fd;
+}
+#endif
+
 static void read_all(void) {
     uint8_t buf[100];
     for (int i = 0; i < NFILES; i++) {
@@ -54,7 +62,7 @@ int main(int argc, char **argv) {
     struct rlimit old, low;
     assert(!getrlimit(RLIMIT_NOFILE, &old));
     low = old;
-    low.rlim_cur = (rlim_t)open_fds() + 1;
+    low.rlim_cur = first_free_fd() + 1;
     assert(!setrlimit(RLIMIT_NOFILE, &low));
     read_all();
 
@@ -66,7 +74,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&g_ov_lock);
     ov_fds_close();
     pthread_mutex_unlock(&g_ov_lock);
-    low.rlim_cur = (rlim_t)open_fds();
+    low.rlim_cur = first_free_fd();
     assert(!setrlimit(RLIMIT_NOFILE, &low));
     HostFs fs = {.journaled=true}; strlcpy(fs.root, argv[1], sizeof fs.root);
     Service mount = {.state=&fs};

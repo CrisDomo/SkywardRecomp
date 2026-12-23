@@ -1,4 +1,4 @@
-// Present slot scheduling (plan todo 8; tools/test_present_slots.py compiles tools/test_present_slots.c against this
+// Present slot scheduling (plan todo 8; builder/crates/repotests/tests/ctests.rs compiles tools/test_present_slots.c against this
 // alone, no Vulkan). One game frame presents its real picture and, while a frame maker runs, the made frames: each
 // present writes into a window image acquired through an acquire semaphore and a copy submission of its own. A slot's
 // semaphore, fence and command buffer can be used again only once that submission completed; a slot whose previous

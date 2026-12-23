@@ -1,4 +1,4 @@
-// The frame-generation scheduler's pure rules, without a GPU (plan todo 10; compiled by tools/test_framegen_sched.py
+// The frame-generation scheduler's pure rules, without a GPU (plan todo 10; compiled by builder/crates/repotests/tests/ctests.rs
 // with -DFRAMEGEN_SCHED_PURE_ONLY): Off makes nothing, Fixed(3) makes two frames per real one, the maker's cap and the
 // image budget clamp a request with their reason, Auto degrades to Off when the display has no headroom, the idle
 // release happens at exactly 120 presents, no made frame is ever planned without its real frame, and a mode, refresh,
@@ -104,6 +104,17 @@ int main(void) {
         FrameGenPlan r = plan_of(&s240, req(FRAMEGEN_SETTING_AUTO, 8, 8, 60, 240, false));
         CHECK(r.active && r.multiplier == 4 && r.made == 3, "auto 240: multiplier %d made %d (want 4 / 3)", r.multiplier,
               r.made);
+        // Rounded down: the present cadence never passes the display's refresh (90 on 144 Hz stays off, 90 on 240 is 2x)
+        FrameGenState s90a, s90b, s120;
+        framegen_state_init(&s90a), framegen_state_init(&s90b), framegen_state_init(&s120);
+        FrameGenPlan a = plan_of(&s90a, req(FRAMEGEN_SETTING_AUTO, 8, 8, 90, 144, false));
+        CHECK(!a.active && a.multiplier == 1, "auto 90 on 144: multiplier %d (want 1)", a.multiplier);
+        FrameGenPlan b = plan_of(&s90b, req(FRAMEGEN_SETTING_AUTO, 8, 8, 90, 240, false));
+        CHECK(b.active && b.multiplier == 2 && b.made == 1, "auto 90 on 240: multiplier %d made %d (want 2 / 1)",
+              b.multiplier, b.made);
+        FrameGenPlan c = plan_of(&s120, req(FRAMEGEN_SETTING_AUTO, 8, 8, 120, 240, false));
+        CHECK(c.active && c.multiplier == 2 && c.made == 1, "auto 120 on 240: multiplier %d made %d (want 2 / 1)",
+              c.multiplier, c.made);
     }
 
     // The idle release: 119 presents off is not enough, the 120th is; a recorded present starts the count again.

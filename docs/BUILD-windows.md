@@ -9,7 +9,7 @@ Run in PowerShell from the repo root:
     powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1
 
 This installs MSYS2 (UCRT64: clang, lld, make, SDL3, FFmpeg, Vulkan loader + headers, shaderc, Vulkan Memory
-Allocator, validation layers), Python 3.12 for the tools (`tools\venv`: unicorn, capstone, lz4, cryptography) and switches the clone to LF line endings.
+Allocator, validation layers) and switches the clone to LF line endings.
 
 ## Build
 From an MSYS2 UCRT64 shell, or Git Bash with MSYS2 first on PATH:
@@ -17,7 +17,6 @@ From an MSYS2 UCRT64 shell, or Git Bash with MSYS2 first on PATH:
     export PATH="/c/msys64/ucrt64/bin:/c/msys64/usr/bin:$PATH"
     make gen        # once: recompile the game from extracted/exefs (your own game files; see the start screen)
     make -j         # -> build/skywardrecomp.exe and the game code library build/skywardgame.dll
-                    # (also creates/completes tools/venv: `make tools-venv`, cryptography for the extractor)
 
 Without `generated/` only the app is built: the start screen builds the game code itself when you set up the game
 files (as for players), given the generator and the compiler (`make gen-helper`, `tools/fetch_zig.sh`).
@@ -27,14 +26,14 @@ Run from a shell that has `C:\msys64\ucrt64\bin` on PATH (SDL3, FFmpeg, Vulkan, 
 
 NVIDIA DLSS / DLAA (optional, RTX GPUs, x86-64): `tools/fetch_ngx.sh` downloads NVIDIA's DLSS SDK at its pinned
 release into `build/ngx-sdk` (not committed: NVIDIA's license). Then `export LARECOMP_NGX_SDK=$(cygpath -m build/ngx-sdk)`
-before `make`, and copy `build/ngx-sdk/nvngx_dlss.dll` next to the exe; `make dist` does that itself. The release
-workflows build this way.
+before `make` to compile the engine in. The DLLs are not shipped in the zip: players put `nvngx_dlss.dll` /
+`nvngx_dlssg.dll` beside the exe or in the data folder themselves. AMD's FSR DLLs likewise stay out of the zip.
 
 ## Windows ARM64 (experimental, cross-built from x64)
 
 The build uses clang's `aarch64-windows-gnu` target and an ARM64 dependency prefix (`SYSROOT`) with the MinGW-w64
 CRT, headers and import libraries from MSYS2's `clangarm64` repo. The x86-64 install above is left untouched;
-`tools/setup_windows_arm64.sh` downloads the ARM64 packages into `build/win-arm64-sysroot/`. Python, the generator
+`tools/setup_windows_arm64.sh` downloads the ARM64 packages into `build/win-arm64-sysroot/`. The generator
 and the helper executables stay x86-64: they produce C for the target CPU (`--simd=asm`) but run on the build machine.
 
     tools/setup_windows_arm64.sh                       # local prefix, no system pacman changes
@@ -75,7 +74,7 @@ by this repo, so an ARM64 launcher binary is out of scope here.
 ## Differences from macOS
 - Guest window 0x70_0000_0000..0x73_2000_0000 is reserved with VirtualAlloc and committed per region
   (kernel regions, modules, HLE heap); stray first touches are committed by a vectored exception handler.
-- AArch64 FP/SIMD instructions are lowered to C (`gen.py --simd=c`, the default on non-arm64 hosts) or passed
+- AArch64 FP/SIMD instructions are lowered to C (`skywardgen --simd=c`, the default on non-arm64 hosts) or passed
   through as inline asm (`--simd=asm`, used for ARM64 targets) instead of the x86-64 C path.
 - Renderer: Vulkan (runtime/nvn/vulkan) instead of Metal; shaders are translated to GLSL and compiled with
   shaderc. macOS keeps Metal.

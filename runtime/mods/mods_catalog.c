@@ -86,6 +86,17 @@ static int rar_part_number(const char *name, char *stem, size_t stem_n) {
     return 0;
 }
 
+static const char *json_str(const ModsJson *j, const char *at, const char *key) {
+    char path[MODS_JSON_PATH];
+    snprintf(path, sizeof path, "%s%s%s", at, *at ? "/" : "", key);
+    const char *v = mods_json_get(j, path);
+    return v && *v && strcmp(v, "null") ? v : NULL;
+}
+static uint64_t json_u64(const ModsJson *j, const char *at, const char *key) {
+    const char *v = json_str(j, at, key);
+    return v ? strtoull(v, NULL, 10) : 0;
+}
+
 // ---------------------------------------------------------------- list (one request)
 static void parse_index(const char *text, size_t len, ModsCatalog *c, char *err, size_t err_size) {
     ModsJson j;
@@ -108,10 +119,16 @@ static void parse_index(const char *text, size_t len, ModsCatalog *c, char *err,
         snprintf(path, sizeof path, "_aRecords[%d]/_aRootCategory/_sName", i);
         const char *cat = mods_json_get(&j, path);
         if (cat) snprintf(it.category, sizeof it.category, "%s", cat);
-        char path2[160];
-        snprintf(path, sizeof path, "_aRecords[%d]/_aPreviewMedia/_aImages[0]/_sBaseUrl", i);
-        snprintf(path2, sizeof path2, "_aRecords[%d]/_aPreviewMedia/_aImages[0]/_sFile220", i);
-        const char *base = mods_json_get(&j, path), *file = mods_json_get(&j, path2);
+        snprintf(path, sizeof path, "_aRecords[%d]", i);
+        it.likes = (int)json_u64(&j, path, "_nLikeCount");
+        it.views = (int)json_u64(&j, path, "_nViewCount");
+        it.added = json_u64(&j, path, "_tsDateAdded");
+        it.modified = json_u64(&j, path, "_tsDateModified");
+        char img[160];
+        snprintf(img, sizeof img, "_aRecords[%d]/_aPreviewMedia/_aImages[0]", i);
+        const char *base = json_str(&j, img, "_sBaseUrl"), *file = json_str(&j, img, "_sFile530");
+        if (!file) file = json_str(&j, img, "_sFile220");
+        if (!file) file = json_str(&j, img, "_sFile");
         if (base && file && !strncmp(base, "https://", 8))
             snprintf(it.image, sizeof it.image, "%s/%s", base, file);
         if (!push(c, &it)) break;
@@ -134,6 +151,17 @@ static bool read_all(const char *path, Buf *b) {
     return true;
 }
 
+static void write_all(const char *path, const Buf *b) {
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    bool ok = fwrite(b->buf, 1, b->len, f) == b->len;
+    if (fclose(f)) ok = false;
+    remove(path);  // (Windows does not rename over a file)
+    if (!ok || rename(tmp, path)) remove(tmp);
+}
+
 static bool cache_fresh(const char *path) {
     struct stat st;
     if (stat(path, &st)) return false;
@@ -145,7 +173,7 @@ bool mods_catalog_fetch(ModsCatalog *c, const char *root, char *err, size_t err_
     if (!c) return false;
     mods_catalog_free(c);
     char cache[1100] = {0};
-    if (root && *root) snprintf(cache, sizeof cache, "%s/cache/mods/catalog.json", root);
+    if (root && *root) snprintf(cache, sizeof cache, "%s/cache/mods/catalog2.json", root);
     Buf b = {0};
     bool from_net = false;
     bool got = *cache && cache_fresh(cache) && read_all(cache, &b);
@@ -153,7 +181,8 @@ bool mods_catalog_fetch(ModsCatalog *c, const char *root, char *err, size_t err_
         // The filtered v11 list carries every SS HD mod in one response; the old Core list is a fallback.
         static const char *const url =
             "https://gamebanana.com/apiv11/Mod/Index?_aFilters%5BGeneric_Game%5D=12657&_nPerpage=50&_nPage=1"
-            "&_csvProperties=_idRow,_sName,_aSubmitter,_aPreviewMedia,_aRootCategory";
+            "&_csvProperties=_idRow,_sName,_aSubmitter,_aPreviewMedia,_aRootCategory,_nLikeCount,_nViewCount,_tsDateAdded,"
+            "_tsDateModified";
         if (fetch(url, &b, err, err_size)) {
             got = from_net = true;
         } else if (*cache && read_all(cache, &b)) {
@@ -166,11 +195,7 @@ bool mods_catalog_fetch(ModsCatalog *c, const char *root, char *err, size_t err_
     }
     parse_index(b.buf, b.len, c, err, err_size);
     if (from_net && c->n && *cache) {  // a failed or empty response is never cached as fresh
-        FILE *f = fopen(cache, "wb");
-        if (f) {
-            fwrite(b.buf, 1, b.len, f);
-            fclose(f);
-        }
+        write_all(cache, &b);
     }
     free(b.buf);
     if (!c->n) {
@@ -179,6 +204,219 @@ bool mods_catalog_fetch(ModsCatalog *c, const char *root, char *err, size_t err_
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- one mod's page
+typedef struct { char *out; size_t n, cap; } Text;
+
+static void text_ch(Text *t, char c) {
+    if (t->n + 1 < t->cap) t->out[t->n++] = c;
+}
+// One code point in what the UI font can draw (Latin-1): typographic marks become their plain form, the rest is dropped.
+static void text_cp(Text *t, uint32_t cp) {
+    if (cp == 0x2018 || cp == 0x2019) cp = '\'';
+    else if (cp == 0x201C || cp == 0x201D) cp = '"';
+    else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2022) cp = '-';
+    else if (cp == 0xA0) cp = ' ';
+    if (cp == 0x2026) text_ch(t, '.'), text_ch(t, '.'), text_ch(t, '.');
+    else if (cp == '\n' || (cp >= 0x20 && cp < 0x7F)) text_ch(t, (char)cp);
+    else if (cp > 0xA0 && cp <= 0xFF && t->n + 2 < t->cap) text_ch(t, (char)(0xC0 | (cp >> 6))), text_ch(t, (char)(0x80 | (cp & 63)));
+}
+static uint32_t utf8_next(const unsigned char **p) {
+    const unsigned char *s = *p;
+    int more = s[0] >= 0xF0 ? 3 : s[0] >= 0xE0 ? 2 : s[0] >= 0xC0 ? 1 : 0;
+    uint32_t cp = more == 3 ? s[0] & 7u : more == 2 ? s[0] & 15u : more == 1 ? s[0] & 31u : s[0];
+    for (s++; more && (*s & 0xC0) == 0x80; more--) cp = cp << 6 | (*s++ & 63u);
+    *p = s;
+    return cp;
+}
+static bool tag_is(const char *tag, const char *name) {  // "br", "br/", "br class=..."
+    size_t n = strlen(name);
+    return !strncasecmp(tag, name, n) && !isalnum((unsigned char)tag[n]);
+}
+// The author's HTML as plain text: line ends for breaks and blocks, "- " for list items, no other markup.
+static void html_text(const char *html, char *out, size_t cap) {
+    Text t = {out, 0, cap};
+    const unsigned char *p = (const unsigned char *)html;
+    while (*p) {
+        if (*p == '<') {
+            const char *tag = (const char *)p + 1, *end = strchr(tag, '>');
+            if (!end) break;
+            if (tag_is(tag, "br") || tag_is(tag, "/p") || tag_is(tag, "/div") || tag_is(tag, "/li") || tag_is(tag, "/ul") ||
+                (tag[0] == '/' && (tag[1] == 'h' || tag[1] == 'H') && isdigit((unsigned char)tag[2])))
+                text_ch(&t, '\n');
+            else if (tag_is(tag, "li"))
+                text_ch(&t, '-'), text_ch(&t, ' ');
+            p = (const unsigned char *)end + 1;
+        } else if (*p == '&') {
+            static const struct { const char *name; uint32_t cp; } ent[] = {
+                {"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}, {"&nbsp;", ' '}};
+            size_t k = 0, n = sizeof ent / sizeof *ent;
+            while (k < n && strncmp((const char *)p, ent[k].name, strlen(ent[k].name))) k++;
+            if (k < n) {
+                text_cp(&t, ent[k].cp), p += strlen(ent[k].name);
+            } else if (p[1] == '#') {
+                bool hex = p[2] == 'x' || p[2] == 'X';
+                char *end;
+                unsigned long cp = strtoul((const char *)p + (hex ? 3 : 2), &end, hex ? 16 : 10);
+                text_cp(&t, (uint32_t)cp);
+                p = (const unsigned char *)(*end == ';' ? end + 1 : end);
+            } else {
+                text_ch(&t, '&'), p++;
+            }
+        } else if (*p == '\r' || *p == '\n' || *p == '\t') {
+            text_ch(&t, ' '), p++;  // (a line end in the source is a space, as in a browser)
+        } else {
+            text_cp(&t, utf8_next(&p));
+        }
+    }
+    out[t.n] = 0;
+    // tidy: no space runs, no space around a line end, at most one empty line, none at either end
+    size_t w = 0;
+    int nl = 2;
+    for (size_t r = 0; r < t.n; r++) {
+        char c = out[r];
+        if (c == '\n') {
+            while (w && out[w - 1] == ' ') w--;
+            if (nl++ < 2) out[w++] = c;
+        } else if (c == ' ') {
+            if (w && out[w - 1] != ' ' && out[w - 1] != '\n') out[w++] = c;
+        } else {
+            out[w++] = c, nl = 0;
+        }
+    }
+    while (w && (out[w - 1] == '\n' || out[w - 1] == ' ')) w--;
+    out[w] = 0;
+}
+
+// A quoted JSON string's contents (from after the quote) without its escapes. Returns malloc'd text.
+static char *json_unescape(const char *s, size_t n) {
+    char *out = (char *)malloc(n * 3 / 2 + 1);  // (\uXXXX, six bytes, becomes at most three)
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] != '\\' || i + 1 >= n) { out[w++] = s[i]; continue; }
+        char e = s[++i];
+        if (e == 'u' && i + 4 < n) {
+            char hex[5] = {s[i + 1], s[i + 2], s[i + 3], s[i + 4], 0};
+            unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+            i += 4;
+            if (cp >= 0xD800 && cp < 0xE000) continue;  // (half of an emoji: the font has none)
+            if (cp < 0x80) { if (cp) out[w++] = (char)cp; }
+            else if (cp < 0x800) out[w++] = (char)(0xC0 | cp >> 6), out[w++] = (char)(0x80 | (cp & 63));
+            else out[w++] = (char)(0xE0 | cp >> 12), out[w++] = (char)(0x80 | (cp >> 6 & 63)), out[w++] = (char)(0x80 | (cp & 63));
+        } else {
+            out[w++] = e == 'n' || e == 'r' || e == 't' ? ' ' : e;
+        }
+    }
+    out[w] = 0;
+    return out;
+}
+
+// The JSON reader refuses a document with a string over 2 KB, and an author's text often is: every long string is
+// emptied in place, and the page's own text is handed out first.
+static size_t take_long_strings(char *buf, size_t len, char **text) {
+    enum { LONG = MODS_JSON_VALUE / 2 };
+    static const char key[] = "\"_sText\":";
+    size_t w = 0;
+    for (size_t r = 0; r < len;) {
+        if (buf[r] != '"') { buf[w++] = buf[r++]; continue; }
+        size_t e = r + 1;
+        while (e < len && buf[e] != '"') e += buf[e] == '\\' ? 2 : 1;
+        if (e >= len) break;  // cut short: the reader says so
+        size_t k = w;
+        while (k && buf[k - 1] == ' ') k--;
+        bool is_text = !*text && k >= sizeof key - 1 && !memcmp(buf + k - (sizeof key - 1), key, sizeof key - 1);
+        if (is_text) *text = json_unescape(buf + r + 1, e - r - 1);
+        if (is_text || e - r > LONG) buf[w++] = '"', buf[w++] = '"';
+        else memmove(buf + w, buf + r, e + 1 - r), w += e + 1 - r;
+        r = e + 1;
+    }
+    buf[w] = 0;
+    return w;
+}
+
+static int newest_first(const void *a, const void *b) {
+    const ModsFileInfo *x = (const ModsFileInfo *)a, *y = (const ModsFileInfo *)b;
+    return x->added < y->added ? 1 : x->added > y->added ? -1 : 0;
+}
+
+bool mods_catalog_details_parse(char *buf, size_t len, ModsDetails *out, char *err, size_t err_size) {
+    memset(out, 0, sizeof *out);
+    char *text = NULL;
+    len = take_long_strings(buf, len, &text);
+    ModsJson j;
+    bool ok = mods_json_parse(buf, len, &j, err, err_size);
+    if (ok && text) html_text(text, out->text, sizeof out->text);
+    free(text);
+    if (!ok) return false;
+    out->id = (int)json_u64(&j, "", "_idRow");
+    const char *v;
+    if ((v = json_str(&j, "", "_sName"))) snprintf(out->name, sizeof out->name, "%s", v);
+    if ((v = json_str(&j, "_aSubmitter", "_sName"))) snprintf(out->author, sizeof out->author, "%s", v);
+    if ((v = json_str(&j, "_aCategory", "_sName"))) snprintf(out->category, sizeof out->category, "%s", v);
+    if ((v = json_str(&j, "", "_sDescription"))) html_text(v, out->tagline, sizeof out->tagline);
+    out->likes = (int)json_u64(&j, "", "_nLikeCount");
+    out->views = (int)json_u64(&j, "", "_nViewCount");
+    out->downloads = (int)json_u64(&j, "", "_nDownloadCount");
+    out->added = json_u64(&j, "", "_tsDateAdded");
+    out->modified = json_u64(&j, "", "_tsDateModified");
+    char at[96];
+    for (int i = 0; out->images_n < MODS_DETAIL_IMAGES; i++) {
+        snprintf(at, sizeof at, "_aPreviewMedia/_aImages[%d]", i);
+        const char *base = json_str(&j, at, "_sBaseUrl"), *file = json_str(&j, at, "_sFile530");
+        if (!base) break;
+        if (!file) file = json_str(&j, at, "_sFile");  // (only the first picture has a 530 px version)
+        if (file && !strncmp(base, "https://", 8))
+            snprintf(out->images[out->images_n++], sizeof out->images[0], "%s/%s", base, file);
+    }
+    for (int i = 0; out->files_n < MODS_DETAIL_FILES; i++) {
+        snprintf(at, sizeof at, "_aFiles[%d]", i);
+        if (!json_u64(&j, at, "_idRow")) break;
+        const char *file = json_str(&j, at, "_sFile");
+        if (!file || !ends_archive(file)) continue;
+        char stem[256], other[256];
+        int part = rar_part_number(file, stem, sizeof stem);
+        if (part > 1) continue;  // (counted with its part 1)
+        ModsFileInfo *f = &out->files[out->files_n++];
+        f->file_id = (int)json_u64(&j, at, "_idRow");
+        snprintf(f->name, sizeof f->name, "%s", file);
+        if ((v = json_str(&j, at, "_sDescription"))) html_text(v, f->desc, sizeof f->desc);
+        f->size = json_u64(&j, at, "_nFilesize");
+        f->added = json_u64(&j, at, "_tsDateAdded");
+        f->downloads = (int)json_u64(&j, at, "_nDownloadCount");
+        if ((v = json_str(&j, at, "_sMd5Checksum")) && strlen(v) == 32) snprintf(f->md5, sizeof f->md5, "%s", v);
+        for (int k = 0; part == 1; k++) {
+            snprintf(at, sizeof at, "_aFiles[%d]", k);
+            if (!json_u64(&j, at, "_idRow")) break;
+            const char *more = json_str(&j, at, "_sFile");
+            if (more && rar_part_number(more, other, sizeof other) > 1 && !strcmp(stem, other))
+                f->size += json_u64(&j, at, "_nFilesize");
+        }
+    }
+    qsort(out->files, (size_t)out->files_n, sizeof out->files[0], newest_first);
+    mods_json_free(&j);
+    if (!out->id) snprintf(err, err_size, "the mod's page couldn't be read");
+    return out->id != 0;
+}
+
+bool mods_catalog_details(int id, const char *root, ModsDetails *out, char *err, size_t err_size) {
+    if (err && err_size) err[0] = 0;
+    char cache[1100] = {0}, url[128];
+    if (root && *root) snprintf(cache, sizeof cache, "%s/cache/mods/page-%d.json", root, id);
+    snprintf(url, sizeof url, "https://gamebanana.com/apiv11/Mod/%d/ProfilePage", id);
+    Buf b = {0};
+    bool from_net = false;
+    bool got = *cache && cache_fresh(cache) && read_all(cache, &b);
+    if (!got) got = from_net = fetch(url, &b, err, err_size);
+    if (!got) got = *cache && read_all(cache, &b);  // offline: an older copy
+    if (!got) return false;
+    if (from_net && *cache) write_all(cache, &b);  // (before the parser changes it)
+    bool ok = mods_catalog_details_parse(b.buf, b.len, out, err, err_size) && out->id == id;
+    free(b.buf);
+    if (!ok && *cache) remove(cache);  // never read a bad page twice
+    if (!ok && err && err_size && !err[0]) snprintf(err, err_size, "the mod's page couldn't be read");
+    return ok;
 }
 
 // ---------------------------------------------------------------- Linkle (pinned files)
@@ -220,7 +458,7 @@ bool mods_catalog_resolve_parts(int id, int want_file_id, ModsParts *out, char *
     enum { MAX_CAND = 96 };
     typedef struct {
         int file_id, part;
-        char name[256], stem[256], url[512];
+        char name[256], stem[256], url[512], md5[33];
         uint64_t size, ts;
     } Cand;
     Cand c[MAX_CAND];
@@ -259,6 +497,9 @@ bool mods_catalog_resolve_parts(int id, int want_file_id, ModsParts *out, char *
         snprintf(path, sizeof path, "Files().aFiles()/%s/_nFilesize", row);
         const char *sz = mods_json_get(&j, path);
         x->size = sz ? strtoull(sz, NULL, 10) : 0;
+        snprintf(path, sizeof path, "Files().aFiles()/%s/_sMd5Checksum", row);
+        const char *md5 = mods_json_get(&j, path);
+        if (md5 && strlen(md5) == 32) snprintf(x->md5, sizeof x->md5, "%s", md5);
         nc++;
     }
     mods_json_free(&j);
@@ -294,6 +535,7 @@ bool mods_catalog_resolve_parts(int id, int want_file_id, ModsParts *out, char *
                 m->file_id = c[k].file_id;
                 snprintf(m->name, sizeof m->name, "%s", c[k].name);
                 snprintf(m->url, sizeof m->url, "%s", c[k].url);
+                snprintf(m->md5, sizeof m->md5, "%s", c[k].md5);
                 m->size = c[k].size;
                 out->size += c[k].size;
                 break;

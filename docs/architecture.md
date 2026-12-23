@@ -6,17 +6,18 @@ fit together. File names are on the current development branch.
 ## From the game files to a running game
 
 1. **Game files.** The player picks a folder with their own extracted game files (`exefs/` and `romfs/`). The start
-   screen (`runtime/ui/launcher.mm`) checks the game version by the main program's build ID (v1.0.0, v1.0.1 and
-   v1.1.0 are supported) and keeps the files in the data folder. Nothing from the game ships with the app.
-2. **Recompiling.** `tools/gen.py` (with `lifter.py`, `passes.py`, `simd_c.py`) turns the AArch64 code of
+   screen (`runtime/ui/launcher.mm`) checks the game version by the main program's build ID (v1.0.0 and
+   v1.0.1 are supported — the tables in `runtime/game_addresses/versions.h`) and keeps the files in the
+   data folder. Nothing from the game ships with the app.
+2. **Recompiling.** `skywardgen` (`builder/crates/`, Rust) turns the AArch64 code of
    `exefs/main` and `exefs/sdk` into C, one C function per game function. Indirect calls go through a lookup table
    from guest address to function (`runtime/dispatch.c`). FP and SIMD instructions become C helpers
    (`runtime/simd.h`, `simd_fp.h`) that match the Switch CPU's results, fused multiply-add included.
-3. **Code patches.** While generating, `tools/patches.py` changes or hooks specific instructions. Every patch checks
+3. **Code patches.** While generating, `builder/crates/sem/src/patches.rs` changes or hooks specific instructions. Every patch checks
    the original instruction word first, so a wrong address or version fails the build instead of patching the wrong
    thing. A hook site calls `rt_hook()` (`runtime/hle/hooks.c`), so what a hook does can change without rebuilding
    the game code.
-4. **Building on the player's machine.** In a release, the start screen runs the frozen generator and a bundled
+4. **Building on the player's machine.** In a release, the start screen runs the generator and a bundled
    compiler (zig) to build the game code library from the player's files (`runtime/gamebuild.c`). The pieces are
    cached, so an update only rebuilds what changed. In a source checkout, `make gen` and `make` do the same.
 5. **Loading.** `runtime/loader.c` loads the game code library (`runtime/gamelib.c`) and binds its imports, host
@@ -72,7 +73,7 @@ ReShade FX compiler (`third_party/reshade_fx`) into its own passes; it injects n
 MIT-licensed starter set, `third_party/reshade_defaults/` (packaged as `reshade-defaults/` next to the program):
 `runtime/main.c` calls `reshade_import_seed` once per start, which copies the files the player lacks into
 `<data root>/reshade/` and records the set's `version.txt` in `reshade/defaults.txt`, so a deleted file stays deleted
-until the version is bumped. `tools/test_reshade_fx.py` checks that each shipped shader has its MIT text, is listed in
+until the version is bumped. `builder/crates/repotests/tests/reshade_fx.rs` checks that each shipped shader has its MIT text, is listed in
 `NOTICES.md` and compiles. Henriko's presets and shaders are never bundled. In
 `backend_present_now`, before `vk_present_draw`, the pass grades a copy of the game picture, so the menu and OSD are
 never graded and the temporal upscalers (FSR, DLSS) still take their colour from the graded image. SS draws its own
@@ -83,21 +84,41 @@ game's UI, drawn later, stays ungraded too. A frame without that draw (menus wit
 `LARECOMP_RESHADE_PRE_UI=0` grades the copy at the present instead. Disabled, the hook
 costs two atomic loads. Ported from Longshot's native ReShade runtime; added for SS's presets: R8G8B8A8 and
 RG16F/R16F render targets, up to four render targets per pass, mip chains for textures that declare `MipLevels`, and
-the `source = "frametime" / "framecount" / "random"` uniforms rewritten every frame. A preset that samples DEPTH
+the `source = "frametime" / "framecount" / "random"` uniforms rewritten every frame. SS-specific sources: `source =
+"skyward_palette"` gives the game's own distance blur / softness ranges for the current area and time of day
+(`dLightEnv_c::currentSpf`, `GA(SS_LIGHT_ENV_CUR_SPF)`; x, y: softness distance and transition, z, w: blur distance and
+transition) and `"skyward_palette_flags"` whether they are valid and whether the palette turns the effects off; effects
+can test `SKYWARD_GAME_PALETTE`. A preset that samples DEPTH
 (DRME and most Henriko presets do) starts grading when a world draw gives the frame its camera depth, not on menus.
 The chosen preset and the switch's on/off state are kept in `reshade/selected.txt` and `reshade/enabled.txt` and
 restored at the next start, so the player's post-processing setting survives closing and reopening the app.
+
+## Mods
+
+A mod is a folder of RomFS files under `<data root>/load/01002DA013484000/` (or `mods/`). `runtime/services/fs.c` reads the
+enabled ones at every boot, in the order of `mods/order.txt`: a file the game has is replaced, one it doesn't have is added,
+names match in any letter case, and an unpacked `x.arc` goes beside the game's `x.arc.LZ`, never in its place. When two mods
+change one file, the earlier one wins.
+
+Character mods get two helps, whichever mod it is:
+
+- **Model repair** (`runtime/mods/linkle_repair.c`), at install and at every start: objects without vertex colours or with a
+  short matrix prefix, which the game skips, are rewritten to the layout of the game's own models. The original stays beside
+  the file as `.bak-linkle`.
+- **Shaders**: for a material and layout the game's files hold no shader for, the game calls its own compiler (subsdk0,
+  `glslc`), and the result goes through the shader translator like any other (`runtime/loader.c`, `runtime/hle/glslc.c`).
+
+The Verified badge comes from `mods-verified.json`, written by `skytools mods-verify`.
 
 ## Menus and settings
 
 The overlay menu and the start screen use Dear ImGui (`runtime/ui/`, `third_party/imgui`). Settings live in
 `runtime/settings.c` and are saved in `skywardrecomp.ini` in the data folder. Menu text is English in the code, with
-translation tables per language. Every colour in `runtime/ui` comes from `runtime/ui/palette.h` (tokens in
-`docs/superpowers/specs/2026-12-01-launcher-visual-overhaul-design.md`); glow, gradient text, shadows and draw-time
-font scaling are not allowed, and `tools/test_ui_palette.py` enforces it.
+translation tables per language. Every colour in `runtime/ui` comes from `runtime/ui/palette.h`; glow, gradient text, shadows and draw-time
+font scaling are not allowed, and `builder/crates/repotests/tests/text_checks2.rs` enforces it.
 
 ## Debugging
 
 Most debug and test switches are environment variables: see [debug-hooks.md](debug-hooks.md). The log is
-`skywardrecomp.log` in the data folder. A crash names the guest address (`main+0x...`), which `tools/sym.py` maps to
+`skywardrecomp.log` in the data folder. A crash names the guest address (`main+0x...`), which `skywardgen sym` maps to
 the game's code.

@@ -40,6 +40,7 @@
 #include "mods/mods_catalog.h"
 #include "mods/mods_install.h"
 #include "mods/mods_manager.h"
+#include "mods/rando_run.h"
 #include "mods/mods_http.h"
 #include "hd_rumble.h"
 #include "zip_safe.h"
@@ -73,6 +74,7 @@ extern "C" {
 #include "input_bind.h"
 #include "nvn/shader_prep.h"
 #include "assets/backdrop_data.h"
+#include "assets/fonts_data.h"
 
 #include <cstdio>
 bool controls_ui_took_back(void);  // ui/controls_ui.mm: B went back a step on Configure inputs
@@ -124,7 +126,7 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 // test build (a pre-release for a few players to try a fix) is test-<name>: the start screen says "Test build <name>",
 // and it previews LARECOMP_TEST_OF - the update check offers that release (or a later one) as soon as it's out, so its
 // players move to it.
-#define LARECOMP_VERSION "v0.9.0"
+#define LARECOMP_VERSION "v0.9.1"
 #define LARECOMP_TEST_OF "v0.8.0"
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }
 
@@ -139,8 +141,8 @@ extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }
 
 #include "update_tags.h"  // tag_rank, tag_label
 #include "update_install.h"  // update_asset_name, update_find_asset, update_asset_url_ok
-#if defined(__linux__) && defined(__x86_64__)
-extern "C" void fsr_install_poll(void);  // fsr_install.mm: settles a finished FSR 4 install; LARECOMP_FSR_INSTALL=1 starts one
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
+extern "C" void fsr_install_poll(void);  // fsr_install.mm: settles a finished FSR install; LARECOMP_FSR_INSTALL=1 starts one
 #endif
 
 static std::string g_update_tag;  // a newer release's tag (g_update_lock)
@@ -177,31 +179,19 @@ static void *update_thread(void *) {
             p = c ? c + 1 : p + strlen(p);
         }
     } else {
-#ifdef _WIN32
-        const char *sr = getenv("SystemRoot");
-        std::string curl = std::string(sr ? sr : "C:\\Windows") + "\\System32\\curl.exe";
-#else
-        std::string curl = "/usr/bin/curl";
-#endif
-        std::string out = std::string(rt_data_root()) + "/cache/releases.json";
-        mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
-        const char *av[] = {curl.c_str(), "-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json",
-                            "-A", "SkywardRecomp/" LARECOMP_VERSION, RELEASES_URL, NULL};
-        PlatProc p = plat_spawn(av, out.c_str(), false);
-        if (!p || plat_proc_wait(p, true) != 0) {
-            remove(out.c_str());
+        // (the app's own downloader, not the system's curl: Wine has none, and some Windows 10 editions neither)
+        ModsHttpOpts opts;
+        mods_http_defaults(&opts);
+        opts.max_bytes = 8u << 20, opts.timeout_ms = 15000;
+        char err[256] = "";
+        const auto take = [](const void *b, size_t n, uint64_t, void *to) { ((std::string *)to)->append((const char *)b, n); return true; };
+        if (!mods_http_get(RELEASES_URL, &opts, take, &body, err, sizeof err)) {
+            fprintf(stderr, "[launcher] update check failed: %s\n", err);
             pthread_mutex_lock(&g_update_lock);
             g_update_state = 3;
             pthread_mutex_unlock(&g_update_lock);
             return NULL;
         }
-        if (FILE *f = fopen(out.c_str(), "rb")) {
-            char buf[8192];
-            size_t n;
-            while ((n = fread(buf, 1, sizeof buf, f)) > 0 && body.size() < (8u << 20)) body.append(buf, n);
-            fclose(f);
-        }
-        remove(out.c_str());
     }
     std::string best;
     // (a test build ranks just below the release it previews; other test builds rank -1: never offered)
@@ -222,8 +212,7 @@ static void *update_thread(void *) {
         UpdateAsset a;
         if (!asset_name.empty() && update_find_asset(body, asset_name, &a) && update_asset_url_ok(a.url))
             asset_url = a.url, asset_size = a.size;
-        UpdateAsset s;
-        if (update_find_asset(body, "SHA256SUMS", &s) && update_asset_url_ok(s.url)) sums_url = s.url;
+        sums_url = update_release_sums_url(body, best);
         if (asset_url.empty())  // (test: LARECOMP_UPDATE_TAGS names no assets; this supplies the download url)
             if (const char *au = getenv("LARECOMP_UPDATE_ASSET_URL"); au && update_asset_url_ok(au)) asset_url = au;
     }
@@ -362,7 +351,10 @@ static bool update_spawn_helper(const std::string &program, const std::vector<st
 }
 #endif
 
+static void *update_install_thread(void *);
+extern "C" void upscaler_cache_adopt(void);
 static void *update_install_thread(void *) {
+    upscaler_cache_adopt();  // keep the old program folder's DLSS/FSR files in the data folder before it is replaced
     std::string url, name, sums_url, tag;
     uint64_t size = 0;
     {
@@ -875,7 +867,7 @@ static void find_game(const std::string &dir, GameFind &f, std::string *describe
 
 // Contextual setup fields: a folder with exefs/romfs needs nothing else, an NSP package may need a key file
 // and can take an optional 1.0.1 update. Remember what find_game() saw so drawing never re-scans a drive.
-// A decrypted dump (.dnsp / .dxci) has its NCAs in the clear, and a .nup holds unencrypted trees: tools/extract.py reads both with no keys (issue #36).
+// A decrypted dump (.dnsp / .dxci) has its NCAs in the clear, and a .nup holds unencrypted trees: the extractor reads both with no keys (issue #36).
 // game_package_needs_keys (runtime/game_find.c) judges by the extension; the extractor still refuses an encrypted one with the reason.
 
 struct PickContext {
@@ -1132,11 +1124,11 @@ static std::string detected_game_version() {
     return "";
 }
 
-// A picked .nsp or .xci (the game package: a cartridge image's secure partition holds the same NCAs a .nsp does):
-// extracted in place by the extractor (tools/extract.py, shipped as the
-// skywardextract helper, or the source checkout's python) straight into extracted/ -- exefs/ + romfs.bin, the
-// layout runtime/services/fs.c serves. The 1.0.1 update package (a .nsp), if there, is applied over the base (extract.py merges
-// its BKTR patch with the base's RomFS, no external tool). Needs
+// A picked .nsp, .xci or .nup (the game package: a cartridge image's secure partition holds the same NCAs a .nsp does):
+// extracted in place by the Rust extractor (builder/crates/extractor, shipped as the skywardextract helper; a source
+// checkout finds it under build/helper or builder/target/release) straight into extracted/ -- exefs/ + romfs.bin, the
+// layout runtime/services/fs.c serves. The 1.0.1 update package (a .nsp), if there, is applied over the base (the extractor
+// merges its BKTR patch with the base's RomFS, no external tool). Needs
 // the console's prod.keys: next to the package, in its parent folder, or already in the data root.
 static bool extract_nsp(const std::string &nsp, const std::string &update) {
     size_t slash = nsp.find_last_of("/\\");
@@ -1160,25 +1152,23 @@ static bool extract_nsp(const std::string &nsp, const std::string &update) {
                 "extracted exefs and romfs folders.");
         return false;
     }
-    char helper[1100], py[1100], script[1100];
+    char helper[1100];
     const char *argv[12];
     int n = 0;
-    if (rt_resource("skywardextract/skywardextract" PLAT_EXE_SUFFIX, NULL, helper, sizeof helper)) {
+    if (rt_resource("skywardextract/skywardextract" PLAT_EXE_SUFFIX, NULL, helper, sizeof helper) ||
+        rt_resource(NULL, "build/helper/skywardextract/skywardextract" PLAT_EXE_SUFFIX, helper, sizeof helper) ||
+        rt_resource(NULL, "builder/target/release/skywardextract" PLAT_EXE_SUFFIX, helper, sizeof helper)) {
         argv[n++] = helper;
-    } else if (rt_resource(NULL, "tools/" PLAT_VENV_PYTHON, py, sizeof py) &&
-               rt_resource(NULL, "tools/extract.py", script, sizeof script)) {
-        argv[n++] = py, argv[n++] = script;
-    } else if (rt_resource(NULL, "tools/extract.py", script, sizeof script)) {
-        argv[n++] = "python", argv[n++] = script;  // (a checkout without the venv: the system's python)
     } else {
-        set_job("The extractor is missing", true, "tools/extract.py wasn't found next to the app.");
+        set_job("The extractor is missing", true,
+                "The skywardextract helper wasn't found next to the app. It is built with the app (make extract-helper builds it alone); rebuild with make.");
         return false;
     }
-    fprintf(stderr, "[launcher] extractor: %s%s\n", argv[0], n > 1 ? " (with tools/extract.py)" : "");
+    fprintf(stderr, "[launcher] extractor: %s\n", argv[0]);
     static std::string a_base, a_keys, a_work;  // (the arguments outlive the spawn)
     static std::string a_update;
     a_update = update;
-    a_base = nsp, a_keys = keys, a_work = ".";  // (cwd is the data root; extract.py appends 'extracted' itself, so passing g_root nested it as extracted/extracted)
+    a_base = nsp, a_keys = keys, a_work = ".";  // (cwd is the data root; the extractor appends 'extracted' itself, so passing g_root nested it as extracted/extracted)
     argv[n++] = "--base", argv[n++] = a_base.c_str();
     if (!a_update.empty()) argv[n++] = "--update", argv[n++] = a_update.c_str();
     if (!a_keys.empty()) argv[n++] = "--keys", argv[n++] = a_keys.c_str();
@@ -1187,16 +1177,12 @@ static bool extract_nsp(const std::string &nsp, const std::string &update) {
     rt_remove_game_files(g_root.c_str());  // (an earlier or interrupted setup's)
     game_files_changed();
     mkdir(g_root.c_str(), 0755);
-    std::string log = "extract.log";  // (data-root level, outside extracted/ so extract.py's rmtree of a stale base_out can't hit the open log file)
+    std::string log = "extract.log";  // (data-root level, outside extracted/ so the extractor's rmtree of a stale base_out can't hit the open log file)
     set_job("Extracting the game from " + nsp.substr(slash == std::string::npos ? 0 : slash + 1) +
             " (this can take several minutes)");
     g_total = 0, g_done = 0;
     fprintf(stderr, "[launcher] extracting %s (keys: %s)\n", nsp.c_str(), keys.c_str());
     PlatProc p = plat_spawn(argv, log.c_str(), false);
-    if (!p && !strcmp(argv[0], "python")) {  // (a source checkout on Linux: python3 is the name, python often isn't)
-        argv[0] = "python3";
-        p = plat_spawn(argv, log.c_str(), false);
-    }
     if (!p) { set_job("The extractor didn't start", true, "See extract.log next to the game files."); return false; }
     int r = plat_proc_wait(p, true);
     // (an .nsp / .xci comes out as exefs/ + romfs.bin; a .nup, which is unencrypted trees, as exefs/ + a romfs/ folder, the layout of an unpacked dump)
@@ -1207,13 +1193,6 @@ static bool extract_nsp(const std::string &nsp, const std::string &update) {
         char why[256];
         last_log_line(log.c_str(), why, sizeof why);
         fprintf(stderr, "[launcher] extractor exit %d, last line: %s (see %s/extract.log)\n", r, why, g_root.c_str());
-        if (strstr(why, "No module named")) {  // (a source checkout run with a python that lacks the extractor's packages)
-            set_job("The extractor's Python packages are missing", true,
-                    std::string(why) + ". This copy of SkywardRecomp runs tools/extract.py with the system's Python, which needs "
-                    "the \"cryptography\" package. Install it with: python -m pip install cryptography. "
-                    "(The released installer / AppImage bundles its own extractor and doesn't need Python.)");
-            return false;
-        }
         set_job("The game package didn't extract", true,
                 std::string(why[0] ? why : "The extractor stopped without saying why.") +
                 " The package was " + nsp + (update.empty() ? "" : ", with the update " + update) +
@@ -1369,6 +1348,22 @@ static void start_game_code_update(void) {
     pthread_detach(th);
 }
 
+// The Randomizer page installed a seed (a game code mod): build the game code for it now, with the start screen's progress page,
+// instead of making the player find the Build page. The loop below takes the request.
+static bool g_build_req, g_play_req;
+extern "C" void randomizer_tick(void);  // randomizer.mm: a game being made goes on whatever page is open
+extern "C" bool launcher_request_game_code_build(void) {
+    if (g_busy || !gamebuild_available()) return false;
+    g_build_req = true;
+    return true;
+}
+
+// Play on the Randomizer page. The loop below takes the request.
+extern "C" bool launcher_request_play(void) {
+    if (g_busy || !g_setup_status.empty()) return false;
+    return g_play_req = true;
+}
+
 // RecompLauncher's setup step (main.c --prepare): the start screen's setup without a window. game: the player's copy
 // (a folder with the game files, or a base .nsp/.xci; NULL: the game files already set up, only the game code built again,
 // e.g. after an update); keys: their prod.keys (NULL: next to the package, as on the start screen). Progress as
@@ -1376,6 +1371,7 @@ static void start_game_code_update(void) {
 // given and none set up.
 extern "C" int launcher_prepare(const char *root, const char *game, const char *keys, FILE *out) {
     g_root = root;
+    settings_load();  // (the headless setup follows the saved settings, e.g. the CPU baseline)
     g_src = game ? game : "";
     g_keys_pick = keys ? keys : "";
     g_headless = true;
@@ -1667,7 +1663,7 @@ static int g_art_w, g_art_h;
 static GpuDevice g_ui_dev;
 
 // The first frame at or after `at` seconds of a video, or a picture (at <= 0), as a texture.
-static void load_frame(GpuDevice dev, const std::string &path, double at, decltype(g_bg) &tex, int &tw, int &th) {
+static void load_frame(GpuDevice dev, const std::string &path, double at, decltype(g_bg) &tex, int &tw, int &th, int max_w = 2560) {
     AVFormatContext *fmt = NULL;
     if (avformat_open_input(&fmt, path.c_str(), NULL, NULL) < 0) return;
     int si = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -1692,9 +1688,9 @@ static void load_frame(GpuDevice dev, const std::string &path, double at, declty
                 // a big picture is shrunk while converting: the window never shows more than ~2560 px of it, and the
                 // pixels (CPU copy, then the texture) cost RAM for nothing
                 int w = fr->width, h = fr->height;
-                if (w > 2560) h = (int)((int64_t)h * 2560 / w), w = 2560;
+                if (w > max_w) h = (int)((int64_t)h * max_w / w), w = max_w;
                 std::vector<uint8_t> rgba((size_t)w * h * 4);
-                SwsContext *sws = sws_getContext(fr->width, fr->height, (AVPixelFormat)fr->format, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
+                SwsContext *sws = sws_getContext(fr->width, fr->height, (AVPixelFormat)fr->format, w, h, AV_PIX_FMT_RGBA, w < fr->width ? SWS_AREA : SWS_BILINEAR, NULL, NULL, NULL);
                 uint8_t *dst[1] = {rgba.data()};
                 int dst_ls[1] = {w * 4};
                 sws_scale(sws, fr->data, fr->linesize, 0, fr->height, dst, dst_ls);
@@ -1748,104 +1744,26 @@ enum Page { MAIN, SETTINGS, SETUP };  // SETTINGS: the shell (in-game menu pages
 static int g_refocus = MAIN;  // back on the main page: select the item of the page we came from (controllers)
 static bool g_files_req;  // the next Settings draw opens the shell's Game Files page
 
-// The Mods page (browse, install, thumbnails) stays here: its thumbnails decode through load_frame below, which needs
-// this file's texture cache. The in-game menu draws it too (menu.mm declares mods_tab_draw).
-// The state lives in mods.h so both surfaces show the same thing. A downloaded mod is never bundled or executed by
-// the UI.
-ModsSource g_mods_source = {false};
-const char *mods_not_available() { return "Mods need network. Mods will appear here when available."; }
-
-// Preview thumbnails: the mod manager downloads them into the cache on its worker thread; here the first sighting of
-// a row decodes the JPG and uploads one texture per mod. A per-frame budget keeps the first fill from stalling.
-struct ModThumb { int id; decltype(g_bg) tex; int w, h; };
-static std::vector<ModThumb> g_mod_thumbs;
-static ImTextureID mod_thumb(const ModsUiItem &m, int &tw, int &th, int &budget) {
-    tw = th = 0;
-    for (const auto &t : g_mod_thumbs)
-        if (t.id == m.id) {
-            tw = t.w, th = t.h;
+// A picture file as a texture for the Mods page (mods_page.mm), at most max_w wide. It stays here: load_frame is this
+// file's decoder, and on macOS the texture needs this file's device.
 #ifdef __APPLE__
-            return (ImTextureID)(__bridge void *)t.tex;
-#else
-            return (ImTextureID)t.tex;
+static std::vector<decltype(g_bg)> g_ui_pictures;  // (ImGui keeps no reference: these do)
 #endif
-        }
-    if (budget <= 0 || !m.id) return 0;
+ImTextureID ui_load_picture(const char *path, int max_w, int *w, int *h) {
+    decltype(g_bg) tex{};
 #ifdef __APPLE__
     if (!g_ui_dev) return 0;  // (Vulkan uploads through the global context and needs no device)
 #endif
-    budget--;
-    char path[1200];
-    snprintf(path, sizeof path, "%s/cache/mods/thumbs/%d.jpg", rt_data_root(), m.id);
-    decltype(g_bg) tex{};
-    int w = 0, h = 0;
-    load_frame(g_ui_dev, path, 0, tex, w, h);
-    // While a download is still running the file may only be missing this frame, so don't record that as final.
-    if (w > 0 || !mods_manager_thumbs_pending()) g_mod_thumbs.push_back({m.id, tex, w, h});
-    tw = w, th = h;
+    load_frame(g_ui_dev, path, 0, tex, *w, *h, max_w);
 #ifdef __APPLE__
+    if (tex) g_ui_pictures.push_back(tex);
     return (ImTextureID)(__bridge void *)tex;
 #else
     return (ImTextureID)tex;
 #endif
 }
 
-// The player may install a mod they already have on disk; the same mapper takes it, so nothing is uploaded anywhere.
-static void SDLCALL picked_mod_file(void *user, const char *const *files, int) {
-    (void)user;
-    if (files && files[0]) mods_manager_install_local(files[0]);
-}
-
-// An install finished and the player hasn't been told yet.
-bool mods_note_pending() { return mods_manager_note_pending(); }
-
-// A toast in the corner when an install finishes: over the launcher, and over gameplay through the in-game overlay
-// (menu.mm calls this while a note is pending). It dismisses itself after a few seconds.
-static double g_mods_toast_until[MODS_UI_MAX_JOBS];
-extern "C" void mods_toast_draw(ImVec2 ds, ImFont *font, float sc) {
-    ModsSnapshot snap;
-    mods_manager_snapshot(&snap);
-    float w = fminf(ds.x * 0.32f, 240 * sc), h = 48 * sc, pad = 16 * sc;
-    float y = ds.y - 85 * sc - h;
-    ImDrawList *dl = ImGui::GetForegroundDrawList();
-    for (int i = 0; i < snap.jobs_n; i++) {
-        const ModsJobUi &j = snap.jobs[i];
-        if (!j.finished) continue;
-        if (g_mods_toast_until[j.slot] == 0.0) g_mods_toast_until[j.slot] = ImGui::GetTime() + 7.0;
-        double left = g_mods_toast_until[j.slot] - ImGui::GetTime();
-        if (left <= 0.0) {
-            mods_manager_dismiss(j.slot);
-            g_mods_toast_until[j.slot] = 0.0;
-            continue;
-        }
-        float a = fminf(1.0f, (float)left * 2.0f);  // fade in the last half second
-        ImU32 bg = PAL_A(PAL_PANEL_U32, (int)(245 * a));
-        ImU32 bd = j.ok ? PAL_A(PAL_OK, (int)(255 * a)) : PAL_A(PAL_ERR, (int)(255 * a));
-        ImVec2 p(ds.x - pad - w, y), q(p.x + w, p.y + h);
-        dl->AddRectFilled(p, q, bg, 7 * sc);
-        dl->AddRect(p, q, PAL_A(PAL_HAIRLINE_STRONG, (int)(255 * a)), 7 * sc, 0, 1 * sc);
-        dl->AddRectFilled(p, ImVec2(p.x + 2 * sc, q.y), bd, 1 * sc);
-        char line[256];
-        snprintf(line, sizeof line, "%s  %s", j.ok ? "Installed:" : "Install failed:", j.title);
-        dl->AddText(font, 0, ImVec2(p.x + 16 * sc, p.y + 10 * sc), PAL_A(PAL_TEXT, (int)(255 * a)), line);
-        const char *sub = j.ok ? "Restart the game to use it." : (j.err[0] ? j.err : "See the Mods page.");
-        dl->AddText(font, 0, ImVec2(p.x + 16 * sc, p.y + 30 * sc), PAL_A(PAL_TEXT2, (int)(225 * a)), sub);
-        y -= h + 10 * sc;
-    }
-}
-
-// ------------------------------------------------------------------ Mods page (Browse + Installed)
-// Shared by the launcher's Mods page and the in-game menu's Mods tab. The page is three pinned rows (tabs, banners,
-// toolbar), one body that scrolls, and a pinned Download Activity strip. Sizes come from the font and the frame height,
-// never from fixed heights, so 1280x720 and 1920x1080 lay out the same.
-// The Mods page is drawn in two ImGui contexts with separate font atlases: a launcher font pointer is invalid in
-// the in-game menu (PushFont asserts on a font that was never loaded there). Use the window's own font instead.
-static ImFont *mods_small_font(void) {
-    ImFont *f = g_font_small;
-    return f && f->ContainerAtlas == ImGui::GetIO().Fonts ? f : ImGui::GetFont();
-}
-
-static bool g_mods_in_game;  // the in-game menu is open (Restart Game is offered); set by menu.mm
+static bool g_mods_in_game;  // the in-game menu is open; set by menu.mm
 void mods_set_in_game(bool in_game) { g_mods_in_game = in_game; }
 
 // Controls tab, HD Rumble setup (controls_ui.mm): a new process picks up the RenHDrum library that was just installed.
@@ -1860,945 +1778,6 @@ extern "C" bool launcher_restart(void) {  // false: it didn't restart (on succes
     rt_paths_restart();
     return false;
 }
-extern "C" void rt_request_reboot(int kind);  // runtime/main.c (2: the start screen; menu.mm uses the same)
-
-static float btn_w(const char *label) { return ImGui::CalcTextSize(label, NULL, true).x + ImGui::GetStyle().FramePadding.x * 2.0f; }
-static float text_w(const char *s) { return ImGui::CalcTextSize(s, NULL, true).x; }
-// The text cut with "..." to fit w.
-static std::string mods_fit(const std::string &s, float w) {
-    if (text_w(s.c_str()) <= w) return s;
-    std::string t = s;
-    while (!t.empty() && text_w((t + "...").c_str()) > w) t.pop_back();
-    return t + "...";
-}
-// A folder-style name ("636393-female-dialogue") as a title ("Female Dialogue"). Names with spaces are left alone.
-static std::string mods_title(const char *raw) {
-    std::string s = raw;
-    if (s.find(' ') != std::string::npos || s.find('-') == std::string::npos) return s;
-    size_t i = 0;
-    while (i < s.size() && isdigit((unsigned char)s[i])) i++;
-    if (i && i < s.size() && s[i] == '-') s = s.substr(i + 1);
-    bool up = true;
-    for (char &c : s) {
-        if (c == '-' || c == '_') c = ' ';
-        if (c == ' ') { up = true; continue; }
-        if (up) c = (char)toupper((unsigned char)c);
-        up = false;
-    }
-    return s.empty() ? std::string(raw) : s;
-}
-static std::string mods_bytes(uint64_t b) {
-    char buf[32];
-    if (b >= (1ull << 30)) snprintf(buf, sizeof buf, "%.1f GB", (double)b / (double)(1ull << 30));
-    else if (b >= (1ull << 20)) snprintf(buf, sizeof buf, "%llu MB", (unsigned long long)(b >> 20));
-    else snprintf(buf, sizeof buf, "%llu KB", (unsigned long long)(b >> 10));
-    return buf;
-}
-// What a running install is doing, in words with real numbers.
-static std::string job_stage(const ModsJobUi &j) {
-    char buf[200];
-    if (j.total && !strncmp(j.status, "Downloading", 11)) {
-        int pct = (int)(100.0 * (double)j.done / (double)j.total);
-        snprintf(buf, sizeof buf, "Downloading %d%% (%s / %s)", pct, mods_bytes(j.done).c_str(), mods_bytes(j.total).c_str());
-        return buf;
-    }
-    return j.status[0] ? j.status : "Queued";
-}
-// A running or finished install of this mod (GameBanana id), or -1.
-static int job_for_mod(const ModsSnapshot &snap, int id) {
-    if (!id) return -1;
-    for (int i = 0; i < snap.jobs_n; i++)
-        if (snap.jobs[i].id == id) return i;
-    return -1;
-}
-static int find_installed(const ModsSnapshot &snap, const std::string &name) {
-    for (int i = 0; i < snap.installed_n; i++)
-        if (name == snap.installed[i].name) return i;
-    return -1;
-}
-
-static bool g_job_details[MODS_UI_MAX_JOBS];  // the Details line of a failed install is open (by job slot)
-
-// Download Activity: one row per install, pinned at the bottom. Height first, so the body above can fill the rest.
-static float activity_h(const ModsSnapshot &snap) {
-    if (!snap.jobs_n) return 0;
-    float h = ImGui::GetStyle().WindowPadding.y * 2.0f;
-    for (int i = 0; i < snap.jobs_n; i++) {
-        h += ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
-        if (!snap.jobs[i].finished) h += ImGui::GetFontSize() * 0.4f + ImGui::GetStyle().ItemSpacing.y;
-        if (g_job_details[snap.jobs[i].slot] && !snap.jobs[i].ok) h += ImGui::GetTextLineHeightWithSpacing();
-    }
-    return h;
-}
-
-// Buttons at the right edge of the current line, left to right in order; returns the one clicked (-1 none).
-static int right_buttons(const char *const *labels, int n, const char *const *tips = NULL) {
-    float total = 0;
-    for (int i = 0; i < n; i++) total += btn_w(labels[i]) + (i ? ImGui::GetStyle().ItemSpacing.x : 0);
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - total);
-    int hit = -1;
-    for (int i = 0; i < n; i++) {
-        if (i) ImGui::SameLine();
-        if (ImGui::Button(labels[i]) && hit < 0) hit = i;
-        if (tips && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tips[i]);
-    }
-    return hit;
-}
-
-static void activity_draw(const ModsSnapshot &snap) {
-    ImGui::PushFont(mods_small_font());
-    for (int i = 0; i < snap.jobs_n; i++) {
-        const ModsJobUi &j = snap.jobs[i];
-        ImGui::PushID(j.slot);
-        ImGui::AlignTextToFramePadding();
-        char head[260];
-        if (!j.finished) {
-            std::string stage = job_stage(j);
-            snprintf(head, sizeof head, "%s - %s", j.title, stage.c_str());
-        } else if (j.ok) {
-            snprintf(head, sizeof head, "%s - Installed", j.title);
-        } else {
-            snprintf(head, sizeof head, "%s - %s", j.title,
-                     j.cancelled ? "Cancelled" : (j.err[0] ? (std::string("Install failed: ") + j.err).c_str() : "Install failed"));
-        }
-        // the labels on the right are fixed; the title takes what is left
-        const char *labels_active[] = {"Cancel##act"};
-        const char *labels_ok[] = {"Dismiss##ok"};
-        const char *labels_fail[] = {"Retry##fail", "Details##fail", "Dismiss##fail"};
-        const char *labels_cancel[] = {"Retry##cx", "Dismiss##cx"};
-        const char *const *labels = labels_active;
-        int n = 1;
-        if (j.finished && j.ok) labels = labels_ok, n = 1;
-        else if (j.finished && j.cancelled) labels = labels_cancel, n = 2;
-        else if (j.finished) labels = labels_fail, n = 3;
-        float right = 0;
-        for (int k = 0; k < n; k++) right += btn_w(labels[k]) + (k ? ImGui::GetStyle().ItemSpacing.x : 0);
-        float room = ImGui::GetContentRegionAvail().x - right - ImGui::GetStyle().ItemSpacing.x;
-        ImGui::TextColored(j.finished ? (j.ok ? PAL_OK_V4 : PAL_ERR_V4) : PAL_TEXT_V4, "%s", mods_fit(head, room).c_str());
-        int hit = right_buttons(labels, n);
-        if (!j.finished && hit == 0) mods_manager_cancel_slot(j.slot);
-        if (j.finished && j.ok && hit == 0) mods_manager_dismiss(j.slot);
-        if (j.finished && !j.ok && hit == 0) mods_manager_retry(j.slot);
-        if (j.finished && !j.ok && !j.cancelled && hit == 1) g_job_details[j.slot] = !g_job_details[j.slot];
-        if (j.finished && !j.ok && j.cancelled && hit == 1) mods_manager_dismiss(j.slot);
-        if (j.finished && !j.ok && !j.cancelled && hit == 2) mods_manager_dismiss(j.slot), g_job_details[j.slot] = false;
-        if (!j.finished && j.total) {
-            float frac = (float)((double)j.done / (double)j.total);
-            ImGui::ProgressBar(frac, ImVec2(-1, ImGui::GetFontSize() * 0.4f), "");
-        } else if (!j.finished) {
-            ImGui::ProgressBar(0.0f, ImVec2(-1, ImGui::GetFontSize() * 0.4f), "");
-        }
-        if (j.finished && !j.ok && g_job_details[j.slot]) {
-            ImGui::TextDisabled("Stopped at: %s", j.stage[0] ? j.stage : "start");
-        }
-        ImGui::PopID();
-    }
-    ImGui::PopFont();
-}
-
-// The op banner: a switch, remove or order change that did not go through (Retry repeats it, Details shows why).
-static bool g_op_details;
-static void op_banner(const ModsSnapshot &snap) {
-    const ModsOpError &op = snap.op;
-    std::vector<const char *> labels;
-    if (op.action != MODS_OP_NONE) labels.push_back("Retry##op");
-    labels.push_back("Details##op");
-    labels.push_back("Dismiss##op");
-    std::string line = std::string(op.title) + ": " + op.cause;
-    float right = 0;
-    for (size_t k = 0; k < labels.size(); k++) right += btn_w(labels[k]) + (k ? ImGui::GetStyle().ItemSpacing.x : 0);
-    float room = ImGui::GetContentRegionAvail().x - right - ImGui::GetStyle().ItemSpacing.x;
-    ImGui::AlignTextToFramePadding();
-    ImGui::PushStyleColor(ImGuiCol_Text, PAL_ERR_V4);
-    ImGui::TextUnformatted(mods_fit(line, room).c_str());
-    ImGui::PopStyleColor();
-    int hit = right_buttons(labels.data(), (int)labels.size());
-    if (hit >= 0) {
-        if (!strncmp(labels[hit], "Retry", 5)) mods_manager_retry_op();
-        else if (!strncmp(labels[hit], "Details", 7)) g_op_details = !g_op_details;
-        else mods_manager_dismiss_op(), g_op_details = false;
-    }
-    if (g_op_details) {
-        ImGui::PushFont(mods_small_font());
-        ImGui::TextDisabled("%s", op.detail);
-        ImGui::PopFont();
-    }
-}
-
-// The Install / progress / Installed / Retry cell of one mod. Returns CELL_INSTALL or CELL_RETRY when clicked (the
-// caller starts it); *slot is the failed job's slot for a Retry.
-enum { CELL_NONE, CELL_INSTALL, CELL_RETRY };
-static int mod_state_cell(const ModsSnapshot &snap, int id, bool installed, float w, int *slot, const char *key) {
-    if (installed) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(PAL_OK_V4, "Installed");
-        return CELL_NONE;
-    }
-    int j = job_for_mod(snap, id);
-    if (j >= 0 && !snap.jobs[j].finished) {
-        const ModsJobUi &job = snap.jobs[j];
-        if (job.total && !strncmp(job.status, "Downloading", 11)) {
-            char pct[24];
-            snprintf(pct, sizeof pct, "%d%%", (int)(100.0 * (double)job.done / (double)job.total));
-            ImGui::ProgressBar((float)((double)job.done / (double)job.total), ImVec2(w, ImGui::GetFrameHeight()), pct);
-        } else {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", job.status[0] ? job.status : "Queued");
-        }
-        return CELL_NONE;
-    }
-    if (j >= 0 && !snap.jobs[j].ok) {
-        *slot = snap.jobs[j].slot;
-        std::string label = std::string("Retry##") + key;
-        if (ImGui::Button(label.c_str(), ImVec2(w, 0))) return CELL_RETRY;
-        return CELL_NONE;
-    }
-    std::string label = std::string("Install##") + key;
-    if (ImGui::Button(label.c_str(), ImVec2(w, 0))) return CELL_INSTALL;
-    return CELL_NONE;
-}
-
-// Installed mods: the enabled romfs mods in load order (their #N), with the conflict counts of each.
-struct InstalledRow {
-    int idx;   // into snap.installed
-    int prio;  // #N among the enabled mods (0 when off)
-    int wins, loses;
-};
-// A Linkle model variant that is no longer offered (its files are not in mods_linkle): its record stays on disk,
-// but the Mods page hides it so nobody edits it by hand. The file-less record (file 0) is not a variant, so it shows.
-static bool linkle_hidden_variant(const ModsUiItem &m) {
-    if (!m.file_id) return false;
-    for (int k = 0; k < MODS_LINKLE_N; k++) {
-        const ModsLinkleMod &L = mods_linkle[k];
-        if (L.id != m.id || L.files_n < 2) continue;
-        for (int f = 0; f < L.files_n; f++)
-            if (L.files[f].file_id == m.file_id) return false;
-        return true;
-    }
-    return false;
-}
-
-static std::vector<InstalledRow> installed_rows(const ModsSnapshot &snap, const ModsConflicts &conf) {
-    std::vector<int> order;  // the conflict scan's order (order.txt), then any mod it did not list
-    for (int k = 0; k < conf.mods_n; k++) {
-        int i = find_installed(snap, conf.mods[k].name);
-        if (i >= 0 && snap.installed[i].type == MODS_TYPE_ROMFS) order.push_back(i);
-    }
-    for (int i = 0; i < snap.installed_n; i++)
-        if (snap.installed[i].type == MODS_TYPE_ROMFS && std::find(order.begin(), order.end(), i) == order.end())
-            order.push_back(i);
-    std::vector<InstalledRow> rows;
-    int prio = 0;
-    for (int i : order) {
-        if (linkle_hidden_variant(snap.installed[i])) continue;
-        InstalledRow r{i, 0, 0, 0};
-        if (snap.installed[i].enabled) r.prio = ++prio;
-        for (int k = 0; k < conf.mods_n; k++)
-            if (!strcmp(conf.mods[k].name, snap.installed[i].name)) r.wins = conf.mods[k].wins, r.loses = conf.mods[k].loses;
-        rows.push_back(r);
-    }
-    return rows;
-}
-
-// Everything the page keeps between frames.
-struct ModsPage {
-    bool inited = false;
-    int tab = 0;  // 0 Browse, 1 Installed
-    int browse_page = 0;
-    char search[128] = "";
-    std::string last_needle, cat;  // cat: the category chip chosen ("" = All)
-    bool linkle_open = false;      // the featured bundle is one collapsed row until asked for
-    int linkle_file = 0;
-    int filter = 0;                // Installed: 0 All, 1 Enabled, 2 Conflicts, 3 Issues
-    std::string sel;               // Installed: the selected mod's install key
-    ModsConflicts conf;
-    uint64_t conf_sig = ~0ull;     // the conflict scan is redone when this changes (0 forces it)
-    bool remove_pending = false;   // open the Remove confirmation on the next frame (top level)
-    std::string remove_name;
-    bool remove_delete = false;    // the confirmation's box: also delete the files (off unless the player ticks it)
-};
-static ModsPage g_mp;
-
-// A signature of what the conflict scan reads: the installed set, their on/off state, and the jobs that finished.
-static uint64_t conflict_sig(const ModsSnapshot &snap) {
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-    for (int i = 0; i < snap.installed_n; i++) {
-        for (const char *c = snap.installed[i].name; *c; c++) mix((unsigned char)*c);
-        mix(snap.installed[i].enabled ? 3 : 5);
-    }
-    for (int i = 0; i < snap.jobs_n; i++) mix(snap.jobs[i].finished ? 7 : 11);
-    return h;
-}
-
-// Pinned banner: changes are saved but the running game reads them at its next start.
-static void restart_banner(void) {
-    std::vector<const char *> labels;
-    if (g_mods_in_game) labels.push_back("Restart Game##rs");
-    labels.push_back("Apply on Next Launch##rs");
-    float right = 0;
-    for (size_t k = 0; k < labels.size(); k++) right += btn_w(labels[k]) + (k ? ImGui::GetStyle().ItemSpacing.x : 0);
-    const char *text = g_mods_in_game ? "Mod changes are saved. They take effect when the game restarts."
-                                      : "Mod changes are saved. They take effect the next time the game starts.";
-    float room = ImGui::GetContentRegionAvail().x - right - ImGui::GetStyle().ItemSpacing.x;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(PAL_WARN_V4, "%s", mods_fit(text, room).c_str());
-    int hit = right_buttons(labels.data(), (int)labels.size());
-    if (hit >= 0) {
-        if (!strncmp(labels[hit], "Restart", 7)) rt_request_reboot(2);  // (the same reboot as Quit to Start Screen)
-        mods_manager_clear_restart();
-    }
-}
-
-// Split the rows into the filter's view, in load order.
-static bool row_passes(const ModsSnapshot &snap, const InstalledRow &r, int filter) {
-    const ModsUiItem &m = snap.installed[r.idx];
-    switch (filter) {
-        case 1: return m.enabled;
-        case 2: return r.wins || r.loses;
-        case 3: return m.health != MODS_HEALTH_OK;
-        default: return true;
-    }
-}
-
-// The detail panel's conflict card: one line per pair, the buttons that resolve it, and the shared files (its own
-// scroll region, at least 120 px tall).
-static void conflict_card(const ModsSnapshot &snap, const ModsUiItem &m, const InstalledRow &r, float sc) {
-    const ModsConflicts &conf = g_mp.conf;
-    ImGui::Separator();
-    // what the overlap means in one sentence, then the mods involved
-    if (r.loses) ImGui::TextColored(PAL_WARN_V4, "Some of its files are replaced by another mod.");
-    std::string counterpart;  // the mod the one-click disable turns off
-    for (int p = 0; p < conf.pairs_n; p++) {
-        const ModsConflictPair &pr = conf.pairs[p];
-        if (!strcmp(pr.loser, m.name)) {
-            ImGui::TextWrapped("Replaced by %s (%d files)", mods_title(pr.winner).c_str(), pr.files);
-            if (counterpart.empty()) counterpart = pr.winner;
-        } else if (!strcmp(pr.winner, m.name)) {
-            ImGui::TextWrapped("Replaces %s (%d files)", mods_title(pr.loser).c_str(), pr.files);
-            if (counterpart.empty()) counterpart = pr.loser;
-        }
-    }
-    if (r.loses && ImGui::Button("Prioritize This Mod##conf")) {
-        mods_manager_move(m.name, -2);  // to the top: it wins every shared file
-        g_mp.conf_sig = 0;
-    }
-    if (r.loses && ImGui::IsItemHovered()) ImGui::SetTooltip("Moves this mod to #1, so its files win every shared file.");
-    if (r.loses) ImGui::SameLine();
-    if (!counterpart.empty()) {
-        if (ImGui::Button("Disable Conflicting##conf")) {
-            mods_manager_toggle(counterpart.c_str(), false);
-            g_mp.conf_sig = 0;
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Switches off %s, so the other mod's files are used.", mods_title(counterpart.c_str()).c_str());
-    }
-    float list_h = 150.0f * sc;  // (room for four or five paths without scrolling)
-    ImGui::Text("Shared files");
-    ImGui::PushFont(mods_small_font());
-    ImGui::BeginChild("##shared", ImVec2(0, list_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened);
-    int shown = 0;
-    for (int k = 0; k < conf.paths_n; k++) {
-        const ModsConflictPath &cp = conf.paths[k];
-        if (strcmp(cp.winner, m.name) && strcmp(cp.loser, m.name)) continue;
-        bool win = !strcmp(cp.winner, m.name);
-        // one clean path per line: the winner's files in the accent colour, the loser's in the warning colour
-        if (win) ImGui::TextColored(PAL_ACCENT_V4, "%s", cp.path);
-        else ImGui::TextColored(PAL_WARN_V4, "%s", cp.path);
-        shown++;
-    }
-    if (!shown) ImGui::TextDisabled("No shared files.");
-    ImGui::EndChild();
-    ImGui::PopFont();
-}
-
-// The featured bundle (Linkle): collapsed to one row by default; Expand shows its three mods with their variants.
-static void featured_bundle(const ModsSnapshot &snap, float sc) {
-    bool have[MODS_LINKLE_N], busy[MODS_LINKLE_N], cur[MODS_LINKLE_N], all = true;
-    int have_file[MODS_LINKLE_N] = {0};
-    int done = 0;
-    for (int k = 0; k < MODS_LINKLE_N; k++) {
-        have[k] = false;
-        for (int i = 0; i < snap.installed_n; i++)
-            if (snap.installed[i].id == mods_linkle[k].id) {
-                have[k] = true;
-                if (snap.installed[i].enabled && snap.installed[i].file_id) have_file[k] = snap.installed[i].file_id;
-            }
-        busy[k] = mods_manager_active(mods_linkle[k].id);
-        // a multi-file mod (the model) is only "in" when the selected variant is the installed one
-        cur[k] = mods_linkle[k].files_n > 1 ? (have[k] && have_file[k] == mods_linkle[k].files[g_mp.linkle_file].file_id) : have[k];
-        all = all && (cur[k] || busy[k]);
-        if (cur[k]) done++;
-    }
-    char head[96];
-    snprintf(head, sizeof head, "Featured: Linkle Bundle (%d/%d installed)", done, MODS_LINKLE_N);
-    float right = btn_w(g_mp.linkle_open ? "Collapse##lk" : "Expand##lk") + btn_w(all ? "Installed##lk" : "Install Missing##lk") + ImGui::GetStyle().ItemSpacing.x;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(mods_fit(head, ImGui::GetContentRegionAvail().x - right - ImGui::GetStyle().ItemSpacing.x).c_str());
-    const char *labels[] = {g_mp.linkle_open ? "Collapse##lk" : "Expand##lk", all ? "Installed##lk" : "Install Missing##lk"};
-    const char *tips[] = {g_mp.linkle_open ? "Hide the three mods." : "Show the three mods and their variants.",
-                          all ? "All three are installed." : "Install the ones you are missing."};
-    int hit = right_buttons(labels, 2, tips);
-    if (hit == 0) g_mp.linkle_open = !g_mp.linkle_open;
-    if (hit == 1 && !all)
-        for (int k = 0; k < MODS_LINKLE_N; k++)
-            if (!cur[k] && !busy[k]) mods_manager_install_linkle(k, g_mp.linkle_file);
-    if (!g_mp.linkle_open) return;
-
-    // the variant box is as wide as its longest label (no clipping)
-    float vw = 0;
-    for (int k = 0; k < MODS_LINKLE_N; k++)
-        for (int f = 0; f < mods_linkle[k].files_n; f++) vw = std::max(vw, text_w(mods_linkle[k].files[f].label));
-    vw += ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-    float aw = std::max(btn_w("Install##lk"), 120.0f * sc);
-    if (ImGui::BeginTable("##linkle_table", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Variant", ImGuiTableColumnFlags_WidthFixed, vw);
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, aw);
-        for (int k = 0; k < MODS_LINKLE_N; k++) {
-            const ModsLinkleMod &L = mods_linkle[k];
-            ImGui::PushID(k);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextWrapped("%s", L.title);
-            ImGui::PushFont(mods_small_font());
-            ImGui::TextDisabled("%s - by %s", L.what, L.author);
-            ImGui::PopFont();
-            ImGui::TableNextColumn();
-            if (L.files_n > 1) {
-                ImGui::SetNextItemWidth(vw);
-                if (ImGui::BeginCombo("##ver", L.files[g_mp.linkle_file].label)) {
-                    for (int f = 0; f < L.files_n; f++)
-                        if (ImGui::Selectable(L.files[f].label, f == g_mp.linkle_file)) g_mp.linkle_file = f;
-                    ImGui::EndCombo();
-                }
-            }
-            ImGui::TableNextColumn();
-            if (cur[k]) {
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(PAL_OK_V4, "Installed");
-            } else {
-                int slot = -1;
-                int c = mod_state_cell(snap, L.id, false, aw, &slot, "lk");
-                if (c == CELL_INSTALL) mods_manager_install_linkle(k, g_mp.linkle_file);
-                if (c == CELL_RETRY) mods_manager_retry(slot);
-            }
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
-    }
-}
-
-// --- The Linkle tab: the three mods as cards, one button for the whole set. Only one player model may be on (the
-// variants share their files), so picking a variant switches the other variants off.
-static uint64_t g_lk_sig = 0;  // the model state the tab last acted on: a switch-off that fails is not retried every frame
-
-static int linkle_installed(const ModsSnapshot &snap, int id, int file_id) {
-    for (int i = 0; i < snap.installed_n; i++)
-        if (snap.installed[i].id == id && (!file_id || snap.installed[i].file_id == file_id)) return i;
-    return -1;
-}
-
-static void linkle_one_model(const ModsSnapshot &snap, const ModsLinkleMod &model, int sel_file) {
-    // any other variant on, the hidden ones too, goes off: only one player model may be active
-    for (int i = 0; i < snap.installed_n; i++)
-        if (snap.installed[i].id == model.id && snap.installed[i].file_id != sel_file && snap.installed[i].enabled)
-            mods_manager_toggle(snap.installed[i].name, false);
-}
-
-static bool lk_switch(const char *id, bool on, float sc) {
-    std::string lbl = std::string(on ? "On" : "Off") + "##" + id;
-    ImGui::PushStyleColor(ImGuiCol_Button, on ? PAL_ACCENT_DIM_V4 : PAL_NAVY_V4);
-    ImGui::PushStyleColor(ImGuiCol_Text, on ? PAL_WHITE_V4 : PAL_DIM_V4);
-    bool hit = ImGui::Button(lbl.c_str(), ImVec2(64.0f * sc, 0.0f));
-    ImGui::PopStyleColor(2);
-    return hit;
-}
-
-static void linkle_tab(const ModsSnapshot &snap, float sc) {
-    int mi = -1;  // the mod with several variants is the player model
-    for (int k = 0; k < MODS_LINKLE_N; k++)
-        if (mods_linkle[k].files_n > 1) mi = k;
-    if (mi < 0) return;
-    const ModsLinkleMod &model = mods_linkle[mi];
-    if (g_mp.linkle_file < 0 || g_mp.linkle_file >= model.files_n) g_mp.linkle_file = 0;
-    const int sel = g_mp.linkle_file, sel_file = model.files[sel].file_id;
-
-    int ix[MODS_LINKLE_N], done = 0, on = 0;
-    bool busy[MODS_LINKLE_N];
-    for (int k = 0; k < MODS_LINKLE_N; k++) {
-        ix[k] = linkle_installed(snap, mods_linkle[k].id, k == mi ? sel_file : 0);
-        busy[k] = mods_manager_active(mods_linkle[k].id);
-        if (ix[k] >= 0) {
-            done++;
-            if (snap.installed[ix[k]].enabled) on++;
-        }
-    }
-    // one model on at a time: act once per change of the model's state
-    uint64_t sig = (uint64_t)sel + 1;
-    for (int i = 0; i < snap.installed_n; i++)
-        if (snap.installed[i].id == model.id)
-            sig = sig * 131 + (uint64_t)snap.installed[i].file_id * 2 + (snap.installed[i].enabled ? 1 : 0);
-    if (sig != g_lk_sig) {
-        g_lk_sig = sig;
-        linkle_one_model(snap, model, sel_file);
-    }
-
-    // header: the state, and the one action for the whole set
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(PAL_TEXT_V4, "Play as Linkle");
-    ImGui::SameLine();
-    if (on == MODS_LINKLE_N) ImGui::TextColored(PAL_OK_V4, "Ready - Linkle active");
-    else ImGui::TextDisabled("%d/%d installed", done, MODS_LINKLE_N);
-    std::vector<const char *> labels, tips;
-    if (done < MODS_LINKLE_N) {
-        labels.push_back("Install All Missing##lkt");
-        tips.push_back("Download and install the Linkle mods you don't have yet.");
-    } else if (on < MODS_LINKLE_N) {
-        labels.push_back("Enable Linkle Mode##lkt");
-        tips.push_back("Turn the Linkle mods on. Their files stay on disk.");
-    }
-    if (on > 0) {
-        labels.push_back("Disable Linkle Mode##lkt");
-        tips.push_back("Turn all three off. Nothing is deleted.");
-    }
-    int hit = labels.empty() ? -1 : right_buttons(labels.data(), (int)labels.size(), tips.data());
-    if (hit >= 0) {
-        const char *what = labels[hit];
-        if (!strncmp(what, "Install", 7)) {
-            for (int k = 0; k < MODS_LINKLE_N; k++)
-                if (ix[k] < 0 && !busy[k]) mods_manager_install_linkle(k, k == mi ? sel : 0);
-        } else if (!strncmp(what, "Enable", 6)) {
-            for (int k = 0; k < MODS_LINKLE_N; k++)
-                if (ix[k] >= 0 && !snap.installed[ix[k]].enabled) mods_manager_toggle(snap.installed[ix[k]].name, true);
-        } else {
-            for (int k = 0; k < MODS_LINKLE_N; k++)
-                if (ix[k] >= 0 && snap.installed[ix[k]].enabled) mods_manager_toggle(snap.installed[ix[k]].name, false);
-        }
-    }
-    ImGui::Separator();
-
-    // three cards: the player model first, then the others in their order
-    int order[MODS_LINKLE_N], n = 0;
-    order[n++] = mi;
-    for (int k = 0; k < MODS_LINKLE_N; k++)
-        if (k != mi) order[n++] = k;
-    const float aw = std::max(btn_w("Install##lkt"), 120.0f * sc), sw = 64.0f * sc;
-    for (int c = 0; c < n; c++) {
-        const int k = order[c];
-        const ModsLinkleMod &L = mods_linkle[k];
-        const ModsUiItem *inst = ix[k] >= 0 ? &snap.installed[ix[k]] : NULL;
-        ImGui::PushID(k);
-        ImGui::BeginChild("##lk_card", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
-        // title row: the action at the right (a switch once installed, else the install button)
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(PAL_TEXT_V4, "%s", L.title);
-        ImGui::SameLine();
-        if (inst) {
-            float x = ImGui::GetContentRegionMax().x - sw;
-            if (x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(x);
-            if (lk_switch("lk_on", inst->enabled, sc)) mods_manager_toggle(inst->name, !inst->enabled);
-        } else {
-            float x = ImGui::GetContentRegionMax().x - aw;
-            if (x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(x);
-            int slot = -1;
-            int cell = mod_state_cell(snap, L.id, false, aw, &slot, "lkt");
-            if (cell == CELL_INSTALL) mods_manager_install_linkle(k, k == mi ? sel : 0);
-            if (cell == CELL_RETRY) mods_manager_retry(slot);
-        }
-        ImGui::PushFont(mods_small_font());
-        ImGui::TextDisabled("%s - by %s", L.what, L.author);
-        ImGui::PopFont();
-        if (k == mi) {
-            // the variant: picking one switches the others off (the picked one on, if it is installed)
-            ImGui::SetNextItemWidth(260.0f * sc);
-            if (ImGui::BeginCombo("##lk_var", model.files[sel].label)) {
-                for (int f = 0; f < model.files_n; f++) {
-                    if (!ImGui::Selectable(model.files[f].label, f == sel)) continue;
-                    g_mp.linkle_file = f;
-                    int j = linkle_installed(snap, model.id, model.files[f].file_id);
-                    if (j >= 0 && !snap.installed[j].enabled) mods_manager_toggle(snap.installed[j].name, true);
-                    g_lk_sig = 0;
-                }
-                ImGui::EndCombo();
-            }
-        }
-        if (inst) {
-            if (inst->enabled) ImGui::TextColored(PAL_OK_V4, "On");
-            else ImGui::TextDisabled("Installed, off");
-        } else if (L.raw_url && L.raw_size) {
-            ImGui::TextDisabled("Not installed - ~%.1f GB download", (double)L.raw_size / 1e9);
-        } else {
-            ImGui::TextDisabled("Not installed");
-        }
-        ImGui::EndChild();
-        ImGui::PopID();
-    }
-}
-
-void mods_tab_draw(float sc) {
-    if (!g_mp.inited && rt_data_root()) {
-        mods_manager_init(rt_data_root());
-        mods_manager_refresh();  // first open: fetch the catalog, so Browse has a list without pressing Refresh
-        g_mp.inited = true;
-    }
-    ModsPage &pg = g_mp;
-    enum { PER_PAGE = 7 };
-    int thumb_budget = 3;  // (mod_thumb is #ifdef'd per backend below)
-    ModsSnapshot snap;
-    mods_manager_snapshot(&snap);
-    g_mods_source.available = snap.browse_n > 0;
-    int installed_mods = 0;  // texture packs live on the Textures page, not here
-    for (int i = 0; i < snap.installed_n; i++)
-        if (snap.installed[i].type != MODS_TYPE_TEXTURES && !linkle_hidden_variant(snap.installed[i])) installed_mods++;
-
-    // The Installed rows and their conflict counts: redone only when what the scan reads has changed.
-    uint64_t sig = conflict_sig(snap);
-    if (sig != pg.conf_sig) mods_conflicts(rt_data_root(), &pg.conf), pg.conf_sig = sig;
-    std::vector<InstalledRow> rows = installed_rows(snap, pg.conf);
-    int conflicted = 0, issues = 0, enabled_n = 0;
-    for (const InstalledRow &r : rows) {
-        if (r.wins || r.loses) conflicted++;
-        if (snap.installed[r.idx].health != MODS_HEALTH_OK) issues++;
-        if (snap.installed[r.idx].enabled) enabled_n++;
-    }
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10 * sc, 6 * sc));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * sc, 8 * sc));
-
-    // ---- pinned: tabs (left), Refresh (right)
-    // (the "on" state is read before the click: the click may change pg.tab, and the Pop must match the Push)
-    bool on_browse = pg.tab == 0, on_installed = pg.tab == 1, on_linkle = pg.tab == 2;
-    if (on_browse) ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_V4_A(0.30f));
-    if (ImGui::Button("Browse##tab")) pg.tab = 0;
-    if (on_browse) ImGui::PopStyleColor();
-    ImGui::SameLine();
-    char installed_label[64];
-    snprintf(installed_label, sizeof installed_label, "Installed (%d)##tab", installed_mods);
-    if (on_installed) ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_V4_A(0.30f));
-    if (ImGui::Button(installed_label)) pg.tab = 1;
-    if (on_installed) ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (on_linkle) ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_V4_A(0.30f));
-    if (ImGui::Button("Linkle##tab")) pg.tab = 2;
-    if (on_linkle) ImGui::PopStyleColor();
-    // Browse's actions sit at the right of this row, with Refresh at the end (Installed has its own row below)
-    static const SDL_DialogFileFilter mod_f[] = {{"Mod archives (zip, 7z, rar)", "zip;7z;rar"}};
-    {
-        const float rx = ImGui::GetContentRegionMax().x, gap = ImGui::GetStyle().ItemSpacing.x;
-        float right_w = btn_w("Refresh##mods") + (pg.tab == 0 ? btn_w("+ From File##mods") + btn_w("Folder##mods") + 2 * gap : 0.0f);
-        ImGui::SameLine(rx - right_w);
-        if (pg.tab == 0) {
-            if (ImGui::Button("+ From File##mods")) SDL_ShowOpenFileDialog(picked_mod_file, NULL, ui_window(), mod_f, 1, NULL, false);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Install a mod from a zip, 7z or rar file.");
-            ImGui::SameLine();
-            if (ImGui::Button("Folder##mods")) {
-                std::string dir = std::string(rt_data_root()) + "/mods";
-                mkdir(dir.c_str(), 0755);
-                SDL_OpenURL(("file:///" + dir).c_str());
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open the mods folder.");
-            ImGui::SameLine();
-        }
-        ImGui::BeginDisabled(snap.busy);
-        if (ImGui::Button("Refresh##mods")) mods_manager_refresh();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Reload the mod catalog.");
-        ImGui::EndDisabled();
-    }
-
-    // ---- pinned: banners (only when there is something to say)
-    if (snap.error[0]) ImGui::TextColored(PAL_ERR_V4, "%s", snap.error);
-    else if (snap.busy) ImGui::TextDisabled("%s", snap.status);
-    if (snap.op.set) op_banner(snap);
-    if (snap.restart_pending) restart_banner();
-
-    // ---- pinned: toolbar for the tab
-    if (pg.tab == 0) {
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.36f);
-        ImGui::InputTextWithHint("##mods_search", "Search mods...", pg.search, sizeof pg.search);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Search the catalog by name.");
-        // category chips: wrap to the next line rather than run off the edge
-        std::vector<std::string> cats;
-        for (int i = 0; i < snap.browse_n; i++)
-            if (snap.browse[i].category[0]) cats.push_back(snap.browse[i].category);
-        std::sort(cats.begin(), cats.end());
-        cats.erase(std::unique(cats.begin(), cats.end()), cats.end());
-        if (!cats.empty()) {
-            float maxx = ImGui::GetContentRegionMax().x;
-            std::vector<std::string> chips = {""};
-            chips.insert(chips.end(), cats.begin(), cats.end());
-            for (size_t c = 0; c < chips.size(); c++) {
-                std::string label = chips[c].empty() ? "All" : chips[c];
-                float w = btn_w((label + "##cat").c_str());
-                if (c && ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x + w <= maxx) ImGui::SameLine();
-                bool on = pg.cat == chips[c];
-                if (on) ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_V4_A(0.30f));
-                if (ImGui::Button((label + "##cat" + chips[c]).c_str())) pg.cat = chips[c], pg.browse_page = 0;
-                if (on) ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", chips[c].empty() ? "Show every mod." : ("Show only " + chips[c] + " mods.").c_str());
-            }
-        }
-    } else if (pg.tab == 2) {
-        linkle_tab(snap, sc);
-    } else {
-        std::string conflicts_label = "Conflicts (" + std::to_string(conflicted) + ")";
-        std::string seg_labels[4] = {"All##seg", "Enabled##seg", conflicts_label + "##seg", "Issues (" + std::to_string(issues) + ")##seg"};
-        for (int s = 0; s < 4; s++) {
-            if (s) ImGui::SameLine();
-            bool on = pg.filter == s;  // read before the click, which may change pg.filter
-            if (on) ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_V4_A(0.30f));
-            if (ImGui::Button(seg_labels[s].c_str())) pg.filter = s;
-            if (on) ImGui::PopStyleColor();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Install from file...##mods2")) SDL_ShowOpenFileDialog(picked_mod_file, NULL, ui_window(), mod_f, 1, NULL, false);
-        ImGui::SameLine();
-        if (ImGui::Button("Mods folder##mods2")) {
-            std::string dir = std::string(rt_data_root()) + "/mods";
-            mkdir(dir.c_str(), 0755);
-            SDL_OpenURL(("file:///" + dir).c_str());
-        }
-    }
-
-    // ---- body: the only scroll region (the Browse table, or the two Installed panes)
-    float bar_h = activity_h(snap);
-    ImGui::BeginChild("##mods_body", ImVec2(0, -bar_h), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
-    if (pg.tab == 0) {
-        featured_bundle(snap, sc);
-        ImGui::Separator();
-
-        std::string needle = pg.search;
-        for (char &c : needle) c = (char)tolower((unsigned char)c);
-        if (needle != pg.last_needle) pg.browse_page = 0, pg.last_needle = needle;
-        std::vector<int> hits;
-        for (int i = 0; i < snap.browse_n; i++) {
-            const ModsUiItem &m = snap.browse[i];
-            std::string title = m.title;
-            for (char &c : title) c = (char)tolower((unsigned char)c);
-            if (!needle.empty() && title.find(needle) == std::string::npos) continue;
-            if (!pg.cat.empty() && pg.cat != m.category) continue;
-            hits.push_back(i);
-        }
-        int pages = ((int)hits.size() + PER_PAGE - 1) / PER_PAGE;
-        if (pages < 1) pages = 1;
-        if (pg.browse_page >= pages) pg.browse_page = pages - 1;
-        if (pg.browse_page < 0) pg.browse_page = 0;
-        int first = pg.browse_page * PER_PAGE, last = first + PER_PAGE;
-        if (last > (int)hits.size()) last = (int)hits.size();
-        // Download only the previews of the rows on screen (the manager dedupes the set).
-        if (!snap.busy && last > first) {
-            int ids[PER_PAGE];
-            for (int k = first; k < last; k++) ids[k - first] = snap.browse[hits[k]].id;
-            mods_manager_request_thumbs(ids, last - first);
-        }
-
-        if (!snap.browse_n && !snap.busy) {
-            ImGui::TextDisabled("Press Refresh to load mods from GameBanana, or install a file.");
-        } else if (hits.empty()) {
-            ImGui::TextDisabled("No mod matches that search or category.");
-        } else {
-            float cw = 0;  // the category column fits its longest name
-            for (int k = first; k < last; k++) cw = std::max(cw, text_w(snap.browse[hits[k]].category[0] ? snap.browse[hits[k]].category : "-"));
-            cw += ImGui::GetStyle().FramePadding.x * 2.0f;
-            float aw = std::max(btn_w("Install##x"), std::max(btn_w("Retry##x"), 120.0f * sc));
-            if (ImGui::BeginTable("##mods_table", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody | ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("Preview", ImGuiTableColumnFlags_WidthFixed, 132 * sc);
-                ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthFixed, cw);
-                ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, aw);
-                ImGui::TableHeadersRow();
-                for (int k = first; k < last; k++) {
-                    const ModsUiItem &m = snap.browse[hits[k]];
-                    ImGui::PushID(hits[k]);
-                    ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    int tw = 0, th = 0;
-                    ImTextureID thumb = snap.busy ? 0 : mod_thumb(m, tw, th, thumb_budget);
-                    if (thumb) ImGui::Image(thumb, ImVec2(120 * sc, 68 * sc));
-                    else ImGui::TextDisabled("-");
-                    ImGui::TableNextColumn();
-                    ImGui::TextWrapped("%s", m.title);
-                    ImGui::PushFont(mods_small_font());
-                    if (m.author[0]) ImGui::TextDisabled("by %s", m.author);
-                    ImGui::PopFont();
-                    ImGui::TableNextColumn();
-                    ImGui::PushFont(mods_small_font());
-                    ImGui::TextDisabled("%s", m.category[0] ? m.category : "-");
-                    ImGui::PopFont();
-                    ImGui::TableNextColumn();
-                    int slot = -1;
-                    int c = mod_state_cell(snap, m.id, m.installed, aw, &slot, "b");
-                    if (c == CELL_INSTALL) mods_manager_install(hits[k]);
-                    if (c == CELL_RETRY) mods_manager_retry(slot);
-                    ImGui::PopID();
-                }
-                ImGui::EndTable();
-            }
-        }
-
-        // Pagination: a gamepad only ever walks the rows on screen.
-        ImGui::BeginDisabled(pg.browse_page <= 0);
-        if (ImGui::Button("< Prev##pg")) pg.browse_page--;
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::Text("%d / %d  (%d mod%s)", pg.browse_page + 1, pages, (int)hits.size(), hits.size() == 1 ? "" : "s");
-        ImGui::SameLine();
-        ImGui::BeginDisabled(pg.browse_page + 1 >= pages);
-        if (ImGui::Button("Next >##pg")) pg.browse_page++;
-        ImGui::EndDisabled();
-    } else if (pg.tab == 1) {
-        // ---- Installed: list (left) and inspector (right)
-        // One plain sentence says how the list works; the badges and the inspector explain the rest.
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("#1 has highest priority | Changes apply on restart");
-        ImGui::PopTextWrapPos();
-        std::vector<InstalledRow> view;
-        for (const InstalledRow &r : rows)
-            if (row_passes(snap, r, pg.filter)) view.push_back(r);
-        if (!installed_mods) {
-            ImGui::TextDisabled("No mods installed. Browse, or install a .zip from disk. Texture packs are on the Textures page.");
-        } else {
-            // the list keeps at least ~340 px (a name needs room): on a narrow window the inspector gives way, not the names
-            float list_w = fmaxf(ImGui::GetContentRegionAvail().x * 0.42f, fminf(340.0f * sc, ImGui::GetContentRegionAvail().x * 0.7f));
-            ImGui::BeginChild("##mods_list", ImVec2(list_w, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
-            if (view.empty()) ImGui::TextDisabled("Nothing matches this filter.");
-            for (const InstalledRow &r : view) {
-                const ModsUiItem &m = snap.installed[r.idx];
-                ImGui::PushID(m.name);
-                bool en = m.enabled;
-                if (ImGui::Checkbox("##on", &en)) {
-                    mods_manager_toggle(m.name, en);
-                    pg.conf_sig = 0;
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip(m.enabled ? "On: loaded when the game starts. Click to switch off." : "Off: not loaded. Click to switch on.");
-                ImGui::SameLine();
-                // one badge on the right: what is wrong with the files first, then the conflict
-                std::string badge;
-                ImVec4 badge_v = PAL_TEXT_V4;
-                if (m.health == MODS_HEALTH_MISSING) badge = "Missing files", badge_v = PAL_ERR_V4;
-                else if (m.health == MODS_HEALTH_CORRUPT) badge = "Corrupted", badge_v = PAL_ERR_V4;
-                else if (r.loses) badge = "Overwritten (" + std::to_string(r.loses) + ")", badge_v = PAL_WARN_V4;
-                else if (r.wins) badge = "Overrides (" + std::to_string(r.wins) + ")", badge_v = PAL_ACCENT_V4;
-                // Two lines per row: the name gets the full width (a badge beside it left the list too narrow to read),
-                // the badge sits under it. The highlight covers both lines.
-                std::string title = mods_title(m.title);
-                char prefix[24] = "";
-                if (r.prio) snprintf(prefix, sizeof prefix, "#%d  ", r.prio);
-                // drawn by hand: an explicit size and rect, so the name always gets the row's width (Selectable's
-                // stretch width came out as a few pixels here)
-                const float frame_h = ImGui::GetFrameHeight(), pad = ImGui::GetStyle().FramePadding.x;
-                const float name_w = fmaxf(ImGui::GetContentRegionAvail().x, 60.0f * sc);
-                const float row_h = badge.empty() ? frame_h : frame_h + ImGui::GetTextLineHeightWithSpacing();
-                ImGui::InvisibleButton("##sel", ImVec2(name_w, row_h), ImGuiButtonFlags_EnableNav);
-                const bool hov_row = ImGui::IsItemHovered();
-                if (ImGui::IsItemClicked() || ImGui::IsItemActivated()) pg.sel = m.name;
-                const bool picked = pg.sel == m.name;
-                ImDrawList *rdl = ImGui::GetWindowDrawList();
-                const ImVec2 rp = ImGui::GetItemRectMin(), rq = ImGui::GetItemRectMax();
-                if (picked || hov_row) rdl->AddRectFilled(rp, rq, picked ? PAL_NAVY_HI : PAL_NAVY, 5.0f * sc);
-                if (picked) rdl->AddRectFilled(rp, ImVec2(rp.x + 3.0f * sc, rq.y), PAL_ACCENT, 2.0f * sc);
-                const float text_max = name_w - 2 * pad;
-                rdl->AddText(ImVec2(rp.x + pad, rp.y + (frame_h - ImGui::GetTextLineHeight()) * 0.5f),
-                             m.enabled ? PAL_TEXT : PAL_OFF, mods_fit(std::string(prefix) + title, text_max).c_str());
-                if (!badge.empty())
-                    rdl->AddText(ImVec2(rp.x + pad, rp.y + frame_h), ImGui::ColorConvertFloat4ToU32(badge_v), badge.c_str());
-                ImGui::PopID();
-            }
-            ImGui::EndChild();
-            ImGui::SameLine();
-
-            // the inspector: the selected mod (the first in view when none is picked)
-            int pick = -1;
-            for (size_t k = 0; k < view.size(); k++)
-                if (pg.sel == snap.installed[view[k].idx].name) pick = (int)k;
-            if (pick < 0 && !view.empty()) pick = 0, pg.sel = snap.installed[view[0].idx].name;
-            ImGui::BeginChild("##mods_inspector", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
-            if (pick >= 0) {
-                const InstalledRow &r = view[pick];
-                const ModsUiItem &m = snap.installed[r.idx];
-                ImGui::TextColored(PAL_TEXT_V4, "%s", mods_fit(mods_title(m.title), ImGui::GetContentRegionAvail().x).c_str());
-                ImGui::PushFont(mods_small_font());
-                ImGui::TextDisabled("Folder: %s", m.name);
-                ImGui::PopFont();
-                bool en = m.enabled;
-                if (ImGui::Checkbox("Enabled##insp", &en)) {
-                    mods_manager_toggle(m.name, en);
-                    pg.conf_sig = 0;
-                }
-                if (m.enabled) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("#%d", r.prio);
-                }
-                // order: only a mod that is on has a place in it; say why when a button is off
-                ImGui::BeginDisabled(!m.enabled);
-                ImGui::BeginDisabled(r.prio <= 1);
-                if (ImGui::Button("Up##ord")) mods_manager_move(m.name, -1), pg.conf_sig = 0;
-                ImGui::EndDisabled();
-                if (r.prio <= 1 && m.enabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Already first in the load order.");
-                ImGui::SameLine();
-                ImGui::BeginDisabled(r.prio <= 0 || r.prio >= enabled_n);
-                if (ImGui::Button("Down##ord")) mods_manager_move(m.name, 1), pg.conf_sig = 0;
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                ImGui::BeginDisabled(r.prio <= 1);
-                if (ImGui::Button("Top##ord")) mods_manager_move(m.name, -2), pg.conf_sig = 0;
-                ImGui::EndDisabled();
-                ImGui::EndDisabled();
-                if (!m.enabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Switch the mod on to change its place in the load order.");
-                if (r.wins || r.loses) conflict_card(snap, m, r, sc);
-                else ImGui::TextDisabled("No shared files with another mod.");
-
-                // footer: Open Folder left, Remove (soft red, asks first) right; the shared-files area above fills the rest
-                ImGui::Separator();
-                if (ImGui::Button("Open Folder##insp")) {
-                    char dir[1100];
-                    mods_installed_dir(rt_data_root(), m.name, dir, sizeof dir);
-                    mkdir(dir, 0755);
-                    SDL_OpenURL(("file:///" + std::string(dir)).c_str());
-                }
-                ImGui::SameLine(ImGui::GetContentRegionMax().x - btn_w("Remove##insp"));
-                ImGui::PushStyleColor(ImGuiCol_Button, PAL_DANGER_SOFT_V4);
-                if (ImGui::Button("Remove##insp")) pg.remove_pending = true, pg.remove_name = m.name, pg.remove_delete = false;
-                ImGui::PopStyleColor();
-            }
-            ImGui::EndChild();
-        }
-    }
-    ImGui::EndChild();
-
-    // ---- pinned: Download Activity, the bottom strip
-    if (bar_h > 0) {
-        ImGui::BeginChild("##mods_activity", ImVec2(0, bar_h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar);
-        activity_draw(snap);
-        ImGui::EndChild();
-    }
-
-    // Remove's confirmation: a modal at the top level (opened from the inspector's frame).
-    if (pg.remove_pending) ImGui::OpenPopup("##remove_mod"), pg.remove_pending = false;
-    if (ImGui::BeginPopupModal("##remove_mod", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-        int i = find_installed(snap, pg.remove_name);
-        std::string title = i >= 0 ? mods_title(snap.installed[i].title) : pg.remove_name;
-        ImGui::Text("Remove %s?", mods_fit(title, 360 * sc).c_str());
-        ImGui::TextWrapped("Its files are kept in cache/removed, and its download stays saved, so it can be put back "
-                           "without a new download. The game files are untouched.");
-        ImGui::Checkbox("Also delete its files and download from disk", &pg.remove_delete);
-        if (pg.remove_delete) ImGui::TextColored(PAL_ERR_V4, "This can't be undone.");
-        ImGui::Separator();
-        ImGui::PushStyleColor(ImGuiCol_Button, PAL_DANGER_SOFT_V4);
-        if (ImGui::Button(pg.remove_delete ? "Delete##confirm" : "Remove##confirm")) {
-            mods_manager_remove(pg.remove_name.c_str(), pg.remove_delete);
-            pg.conf_sig = 0;
-            pg.sel.clear();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel##confirm")) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-    ImGui::PopStyleVar(2);
-}
-
-// A big menu line: gold + a marker when focused / hovered (keyboard, gamepad or mouse), grey when disabled
 static bool g_menu_small;  // sub pages: buttons in the small font
 bool menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, ImFont *font_caption, bool in_game, void (*prelaunch)(float), void (*save_data)(float), void (*files)(float));  // menu.mm
 void menu_tabs_focus(bool first_tab);
@@ -3218,15 +2197,17 @@ static bool play_button(const char *label, ImVec2 at, float w, float h, float s,
 // Slide pictures, fetched from the web once into cache/spotlight/ on a worker thread (nothing is bundled): the 4K pack's
 // own site and GameBanana's CDN for the Linkle mod. Until a file is there the panel keeps its dark surface.
 struct SpotPic { const char *url; const char *file; decltype(g_bg) tex; int w, h; bool done; double next; };
-static SpotPic g_spot_pics[2] = {
+static SpotPic g_spot_pics[3] = {
     {"https://static.wixstatic.com/media/94b4ea_18ff4ed490354073890f35b0a3115a97~mv2.png/v1/fill/w_960,h_540,al_c/"
      "94b4ea_18ff4ed490354073890f35b0a3115a97~mv2.png", "texpack.png", {}, 0, 0, false, 0.0},
     {"https://images.gamebanana.com/img/ss/mods/220-90_69834849e66b1.jpg", "linkle.jpg", {}, 0, 0, false, 0.0},
+    {"", "randomizer.jpg", {}, 0, 0, false, 0.0},  // (no web picture for the Randomizer slide: dark panel)
 };
 static std::string g_spot_dir;
 static bool g_spot_started = false;
 static void *spot_fetch(void *) {
     for (const SpotPic &p : g_spot_pics) {
+        if (!p.url || !*p.url) continue;
         std::string path = g_spot_dir + "/" + p.file;
         if (file_exists(path)) continue;
         ModsHttpOpts opts;
@@ -3253,17 +2234,19 @@ static void spot_load(SpotPic &p, double now) {
 // read from what is on disk, once a second. Returns the Settings tab a button opens (-1: none).
 static int spotlight_draw(ImVec2 ds, float s) {
     struct Slide { const char *tag; ImU32 tag_col; const char *title; const char *sub; int tab; };
-    static const Slide slides[2] = {
+    static const Slide slides[3] = {
         {"4K TEXTURES", PAL_ACCENT, "4K HD Texture Pack",
          "Upgrade world, character, and UI textures to crisp 4K.", 14},
         {"MOD SPOTLIGHT", PAL_WARN, "Play as Linkle",
          "Play as Linkle with custom model, dialogue, and voice mod bundle.", 11},
+        {"NEW", PAL_ACCENT, "Randomizer support",
+         "Generate a randomized seed and play Skyward Sword reshuffled.", 16},
     };
     const double kRotate = 6.5, kFade = 0.2;
     static int cur = 0;
     static bool hidden = false, started = false;
     static double shown_at = 0.0, checked_at = -100.0;
-    static bool have[2] = {false, false};  // [0] a texture pack is installed, [1] a Linkle mod is installed
+    static bool have[3] = {false, false, false};  // [0] texpack, [1] Linkle, [2] a randomizer seed is on
     const double now = ImGui::GetTime();
     if (!started) started = true, shown_at = now;
     if (!g_spot_started && rt_data_root() && *rt_data_root()) {  // the pictures: one worker, once per session
@@ -3283,7 +2266,15 @@ static int spotlight_draw(ImVec2 ds, float s) {
         checked_at = now;
         ModsSnapshot snap;
         mods_manager_snapshot(&snap);
-        have[0] = have[1] = false;
+        have[0] = have[1] = have[2] = false;
+        {
+            char seed_names[40][96];
+            const int nseeds = rt_data_root() ? rando_seed_list(rt_data_root(), seed_names, 40) : 0;
+            for (int i = 0; i < nseeds && !have[2]; i++)
+                for (int k = 0; k < snap.installed_n; k++)
+                    if (snap.installed[k].code && snap.installed[k].enabled && !strcmp(snap.installed[k].title, seed_names[i]))
+                        have[2] = true;
+        }
         for (int i = 0; i < snap.installed_n; i++) {
             const ModsUiItem &m = snap.installed[i];
             if (m.type == MODS_TYPE_TEXTURES) have[0] = have[0] || m.installed;
@@ -3300,7 +2291,7 @@ static int spotlight_draw(ImVec2 ds, float s) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (hidden) {
         ImGui::PushFont(g_font_small);
-        const char *lbl = "Show Spotlight (2)##sp";
+        const char *lbl = "Show Spotlight (3)##sp";
         ImGui::SetCursorScreenPos(ImVec2(right - ImGui::CalcTextSize(lbl).x - 2.0f * ImGui::GetStyle().FramePadding.x - 4.0f * s,
                                          bottom - frame));
         if (ImGui::SmallButton(lbl)) hidden = false, shown_at = now;
@@ -3308,7 +2299,7 @@ static int spotlight_draw(ImVec2 ds, float s) {
         return -1;
     }
 
-    if (!ImGui::IsMouseHoveringRect(p0, p1) && now - shown_at >= kRotate) cur = (cur + 1) % 2, shown_at = now;
+    if (!ImGui::IsMouseHoveringRect(p0, p1) && now - shown_at >= kRotate) cur = (cur + 1) % 3, shown_at = now;
     const float fade = (float)std::min(1.0, (now - shown_at) / kFade);
     const Slide &sl = slides[cur];
     const bool on = have[cur];
@@ -3337,7 +2328,7 @@ static int spotlight_draw(ImVec2 ds, float s) {
     // top row: tag at the left, status and Hide at the right
     ImGui::SetCursorScreenPos(ImVec2(p0.x + pad, p0.y + pad));
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(sl.tag_col), "%s", sl.tag);
-    const char *st = on ? "Installed" : (cur == 0 ? "Available" : "Bundle");
+    const char *st = on ? "Installed" : (cur == 0 ? "Available" : cur == 2 ? "New" : "Bundle");
     const float hide_w = ImGui::CalcTextSize("Hide").x + 2.0f * ImGui::GetStyle().FramePadding.x;
     ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - hide_w - 10.0f * s - ImGui::CalcTextSize(st).x, p0.y + pad));
     ImGui::TextColored(on ? PAL_OK_V4 : PAL_DIM_V4, "%s", st);
@@ -3358,7 +2349,8 @@ static int spotlight_draw(ImVec2 ds, float s) {
 
     // bottom: one call to action, then the dots and the arrows on one row
     const float y_row = p1.y - pad - frame;
-    const char *cta = on ? (cur == 0 ? "Manage Textures >" : "Manage in Mods >") : (cur == 0 ? "Upgrade to 4K >" : "Explore Linkle Mod >");
+    const char *cta = on ? (cur == 0 ? "Manage Textures >" : cur == 2 ? "Open Randomizer >" : "Manage in Mods >")
+                         : (cur == 0 ? "Upgrade to 4K >" : cur == 2 ? "Open Randomizer >" : "Explore Linkle Mod >");
     ImGui::SetCursorScreenPos(ImVec2(p0.x + pad, y_row - frame - 8.0f * s));
     ImGui::PushStyleColor(ImGuiCol_Button, PAL_ACCENT_DIM_V4);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, PAL_NAVY_HI_V4);
@@ -3366,7 +2358,7 @@ static int spotlight_draw(ImVec2 ds, float s) {
     ImGui::PopStyleColor(2);
 
     float dot_x = p0.x + pad;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         const float w = i == cur ? 40.0f * s : 14.0f * s, h = 6.0f * s;
         const ImVec2 a(dot_x, y_row + (frame - h) * 0.5f);
         dl->AddRectFilled(a, ImVec2(a.x + w, a.y + h), PAL_WHITE_A(60), h * 0.5f);
@@ -3381,9 +2373,9 @@ static int spotlight_draw(ImVec2 ds, float s) {
         dot_x += w + 8.0f * s;
     }
     ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - frame * 2.0f - 6.0f * s, y_row));
-    if (ImGui::Button("##sp", ImVec2(frame, frame))) cur = (cur + 1) % 2, shown_at = now;  // (MDI chevrons)
+    if (ImGui::Button("##sp", ImVec2(frame, frame))) cur = (cur + 1) % 3, shown_at = now;  // (MDI chevrons)
     ImGui::SameLine();
-    if (ImGui::Button("##sp", ImVec2(frame, frame))) cur = (cur + 1) % 2, shown_at = now;
+    if (ImGui::Button("##sp", ImVec2(frame, frame))) cur = (cur + 1) % 3, shown_at = now;
 
     ImGui::PopFont();
     ImGui::PopStyleVar();
@@ -3450,8 +2442,10 @@ static bool launcher_pad_event(const SDL_Event &e) {
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         float v = e.gaxis.value / 32767.0f;
         // the left stick also works as the d-pad (ImGui moves between items with the d-pad only; the stick scrolls):
-        // pressed past half way, released under 0.3
-        if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+        // pressed past half way, released under 0.3. A page that owns the stick (Calibrate sticks:
+        // sf_pad_claim_stick) skips this: the stick feeds only its live preview, the row focus does not move.
+        bool owned = sf_pad_stick_claimed();
+        if (!owned && (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY)) {
             static bool held[4];  // left, right, up, down
             bool x = e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX;
             int neg = x ? 0 : 2, pos = neg + 1;
@@ -3463,10 +2457,10 @@ static bool launcher_pad_event(const SDL_Event &e) {
                 if (now != held[i]) { held[i] = now; io.AddKeyEvent(keys[i], now); }
             }
         }
-        if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+        if (!owned && e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, v < -0.3f, v < -0.3f ? -v : 0);
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, v > 0.3f, v > 0.3f ? v : 0);
-        } else if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+        } else if (!owned && e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp, v < -0.3f, v < -0.3f ? -v : 0);
             io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, v > 0.3f, v > 0.3f ? v : 0);
         }
@@ -4062,7 +3056,15 @@ static void save_data_ui(float sc, bool busy) {
         }
         ImGui::PushFont(g_font_small);
         ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("Saves: %s/save", rt_data_root());
+        if (save_backup_current_rando(rt_data_root())) {
+            char setlbl[96];
+            save_backup_current_set(rt_data_root(), setlbl, sizeof setlbl);
+            ImGui::TextColored(PAL_WARN_V4, "Randomizer save set: %s", setlbl);
+            ImGui::TextDisabled("Saves: %s/rando/%s/save - kept apart from the normal game's saves (different item worlds).",
+                                rt_data_root(), setlbl);
+        } else {
+            ImGui::TextDisabled("Saves: %s/save", rt_data_root());  // (the normal game: nothing randomizer about this page)
+        }
         ImGui::PopTextWrapPos();
         ImGui::PopFont();
         if (opt_action("Back up now", "", "Copies your saves to the backups "
@@ -4153,10 +3155,15 @@ static void save_data_ui(float sc, bool busy) {
         int nb = save_backup_list(rt_data_root(), list, SAVE_BACKUP_KEEP);
         if (nb) {
             opt_section("Backups");
+            // The save-set column only where it means something (a randomizer save set in use or among the backups): on
+            // a normal game the list stays the plain four columns.
+            bool show_set = save_backup_current_rando(rt_data_root());
+            for (int i = 0; i < nb && !show_set; i++) show_set = save_backup_is_randomizer(rt_data_root(), list[i].name);
             ImGui::PushFont(g_font_small);
-            if (ImGui::BeginTable("##backups", 4,
+            if (ImGui::BeginTable("##backups", show_set ? 5 : 4,
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
                 ImGui::TableSetupColumn("When");
+                if (show_set) ImGui::TableSetupColumn("Set");
                 ImGui::TableSetupColumn("Type");
                 ImGui::TableSetupColumn("Size");
                 ImGui::TableSetupColumn("Action");
@@ -4174,11 +3181,17 @@ static void save_data_ui(float sc, bool busy) {
                     ImGui::TableSetColumnIndex(0);
                     ImGui::PushID(list[i].name);
                     if (ImGui::Selectable(when, false)) ask();
-                    ImGui::TableSetColumnIndex(1);
+                    int col = 1;
+                    if (show_set) {
+                        ImGui::TableSetColumnIndex(col++);
+                        const bool r = save_backup_is_randomizer(rt_data_root(), list[i].name);
+                        ImGui::TextColored(r ? PAL_WARN_V4 : PAL_TEXT2_V4, "%s", r ? "Randomizer" : "Normal");
+                    }
+                    ImGui::TableSetColumnIndex(col++);
                     ImGui::TextUnformatted(strstr(list[i].name, "-auto") ? "Auto" : "Manual");
-                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TableSetColumnIndex(col++);
                     ImGui::TextUnformatted(size);
-                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TableSetColumnIndex(col);
                     if (ImGui::SmallButton("Restore")) ask();
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Delete")) {
@@ -4681,36 +3694,32 @@ extern "C" void launcher_run(const char *root) {
     // fonts belong to this context: back here via "Title screen" (in-place reboot) the previous run's are gone with
     // its context, so load them again (a stale pointer here aborted in PushFont - user, 0.1 RC)
     g_font_small = g_font_menu = g_font_title = g_font_big = g_font_busy = NULL;
-    // Baloo 2 SemiBold (OFL, shipped: third_party/fonts/Baloo2) - rounded, game-like; it runs small, hence the sizes
-    char baloo[1024];
-    std::string own = rt_resource("Baloo2-SemiBold.ttf", "third_party/fonts/Baloo2/Baloo2-SemiBold.ttf", baloo, sizeof baloo) ? baloo : "";
-    const char *fonts[] = {getenv("LARECOMP_LAUNCHER_FONT") ? getenv("LARECOMP_LAUNCHER_FONT") : "",  // (test)
-                           own.c_str(), "fonts/nintendo_udsgr_std_003.ttf", "/System/Library/Fonts/Avenir Next.ttc",
-                           "/System/Library/Fonts/Helvetica.ttc", "C:/Windows/Fonts/segoeui.ttf"};
+    // Baloo 2 SemiBold (OFL) - rounded, game-like; it runs small, hence the sizes. Embedded with the icon font
+    // (runtime/ui/assets/fonts_data.h, tools/gen_ui_fonts.sh): a file next to the executable could be missing (a copied
+    // app, or the Linux AppImages v0.8.7 to v0.8.9, which drew every icon as "?")
+    const char *test_font = getenv("LARECOMP_LAUNCHER_FONT");  // (test) another face, from a file
+    if (test_font && !file_exists(test_font)) test_font = NULL;
     static const ImWchar ranges[] = {0x20, 0xFF, 0x2039, 0x203A, 0x2192, 0x2192, 0x2713, 0x2713, 0x25B8, 0x25B8, 0};  // + ‹ › → ✓ ▸
     // Material Design Icons (Apache-2.0, third_party/fonts/MaterialDesignIcons): a subset merged into the text fonts, so an
     // icon is a glyph in a label. Its codepoints are remapped to U+E000.. (ImWchar is 16-bit here, so MDI's own U+F0000
     // range can't be used). Each merge follows its base font: MergeMode joins the last one.
-    char mdi[1024];
-    const bool have_mdi = rt_resource("MaterialDesignIcons-subset.ttf", "third_party/fonts/MaterialDesignIcons/materialdesignicons-subset.ttf", mdi, sizeof mdi);
     static const ImWchar mdi_ranges[] = {0xE000, 0xE00D, 0};
-    ImFontConfig merge;
+    ImFontConfig text, merge;
+    text.FontDataOwnedByAtlas = merge.FontDataOwnedByAtlas = false;  // (the arrays are static)
     merge.MergeMode = true;
     merge.PixelSnapH = true;
-    for (const char *p : fonts) {
-        if (g_font_menu || !*p || !file_exists(p)) continue;
-        g_font_small = io.Fonts->AddFontFromFileTTF(p, 34, NULL, ranges);
-        // the icons run ~20% larger than the text at the same size: merged at 80% so they sit with the caps
-        if (have_mdi && g_font_small) io.Fonts->AddFontFromFileTTF(mdi, 27, &merge, mdi_ranges);
-        g_font_menu = io.Fonts->AddFontFromFileTTF(p, 51, NULL, ranges);
-        if (have_mdi && g_font_menu) io.Fonts->AddFontFromFileTTF(mdi, 41, &merge, mdi_ranges);
-        g_font_big = io.Fonts->AddFontFromFileTTF(p, 69, NULL, ranges);
-        if (have_mdi && g_font_big) io.Fonts->AddFontFromFileTTF(mdi, 55, &merge, mdi_ranges);
-        g_font_busy = io.Fonts->AddFontFromFileTTF(p, 101, NULL, ranges);
-        static const ImWchar title_ranges[] = {0x20, 0x20, 0x30, 0x39, 0x41, 0x5A, 0x61, 0x7A, 0};
-        g_font_title = io.Fonts->AddFontFromFileTTF(p, 160, NULL, title_ranges);
-    }
-    if (!g_font_menu) g_font_small = g_font_menu = g_font_title = g_font_big = g_font_busy = io.Fonts->AddFontDefault();
+    auto ui_font = [&](float size, const ImWchar *r) {
+        return test_font ? io.Fonts->AddFontFromFileTTF(test_font, size, NULL, r)
+                         : io.Fonts->AddFontFromMemoryTTF(kUiBaloo2, sizeof kUiBaloo2, size, &text, r);
+    };
+    // the icons run ~20% larger than the text at the same size: merged at 80% so they sit with the caps
+    auto icons = [&](float size) { io.Fonts->AddFontFromMemoryTTF(kUiIcons, sizeof kUiIcons, size, &merge, mdi_ranges); };
+    g_font_small = ui_font(34, ranges); icons(27);
+    g_font_menu = ui_font(51, ranges); icons(41);
+    g_font_big = ui_font(69, ranges); icons(55);
+    g_font_busy = ui_font(101, ranges);
+    static const ImWchar title_ranges[] = {0x20, 0x20, 0x30, 0x39, 0x41, 0x5A, 0x61, 0x7A, 0};
+    g_font_title = ui_font(160, title_ranges);
     ImGuiStyle &st = ImGui::GetStyle();
     pal_apply_style(st);
     st.Colors[ImGuiCol_Header] = PAL_CLEAR_V4;
@@ -4848,6 +3857,21 @@ extern "C" void launcher_run(const char *root) {
                     (unsigned long long)bg_frames, (unsigned long long)bg_gap);
         }
         last_frame = now;
+        randomizer_tick();
+        if (g_build_req) {  // (the Randomizer page: a seed was installed)
+            g_build_req = false;
+            if (!g_busy) {
+                fprintf(stderr, "[launcher] a game code mod was installed: building the game code\n");
+                page = SETTINGS, g_files_req = true;
+                start_game_code_update();
+            }
+        }
+        if (g_play_req) {
+            g_play_req = false;
+            settings_save();
+            if (g_settings.menu_tip_seen) play = true;
+            else page = MAIN;  // (the first start: the start screen's Play asks its questions first)
+        }
         if (play_at_env && g_setup_status.empty() && now - loop_t0 >= (uint64_t)(atof(play_at_env) * 1000)) play = true, play_at_env = NULL;
         if (skip_at_env && g_prep_wait && now - loop_t0 >= (uint64_t)(atof(skip_at_env) * 1000)) g_prep_skip = 1, skip_at_env = NULL;
         // PLAY while that still runs: its bar (with Skip) until it's done
@@ -4888,6 +3912,7 @@ extern "C" void launcher_run(const char *root) {
             last_active = SDL_GetTicks();
             input_cursor_event(&e);  // (pad / key: the cursor hides; ImGui's backend leaves it so, below)
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
+            if (mods_drop_event(&e)) page = SETTINGS, g_tab_request_ext = 11;  // a mod dropped on the window: to the Mods page
             if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) exit(0);
         }
@@ -4941,7 +3966,7 @@ extern "C" void launcher_run(const char *root) {
 #endif
             if (input_cursor_hidden()) io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
             else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
             fsr_install_poll();
 #endif
             ImGui_ImplSDL3_NewFrame();
@@ -4962,7 +3987,7 @@ extern "C" void launcher_run(const char *root) {
             if (art_on || (g_bg && (g_setup_status.empty() || update_only))) {  // cover the window, keep the aspect
                 float ia = art_on ? (float)g_art_w / g_art_h : (float)g_bg_w / g_bg_h, wa = ds.x / ds.y;
                 ImVec2 uv0(0, 0), uv1(1, 1);
-                if (wa > ia) { float v = ia / wa; uv0.y = (1 - v) / 2; uv1.y = 1 - uv0.y; }
+                if (wa > ia) { float v = ia / wa; uv0.y = (1 - v) * 0.32f; uv1.y = uv0.y + v; }  // bias up: keep heads, flowers still peeking at the bottom
                 else { float u = wa / ia; uv0.x = (1 - u) / 2; uv1.x = 1 - uv0.x; }
                 bg->AddImage(art_on ? ART_TEXID : BG_TEXID, ImVec2(0, 0), ds, uv0, uv1);
             } else if (update_only) {
@@ -5121,7 +4146,7 @@ extern "C" void launcher_run(const char *root) {
                 }
 
                 // Hero, frameless: status pills, the emblem with the wordmark, then one row of actions
-                const float hero_y = 150.0f * s;
+                const float hero_y = 310.0f * s;  // lowered: clear of the backdrop faces at 16:9 (wordmark sits below them)
                 ImGui::PushFont(g_font_small);
                 ImGui::SetCursorScreenPos(ImVec2(x0, hero_y));
                 const char *chip_txt = home_status_chip(g_setup_status, busy);
@@ -5289,7 +4314,7 @@ extern "C" void launcher_run(const char *root) {
             }
             // (version, Support and the update line now sit in the top bar)
             if (int sp = spotlight_draw(ds, s); sp >= 0) {
-                if (sp == 11) g_mp.tab = 2;  // the Linkle slide opens the Mods page's Linkle tab
+                if (sp == 11) mods_page_open_linkle();  // the Linkle slide opens the Mods page on its set
                 menu_tabs_focus_tab(sp), page = SETTINGS;
             }
             ImGui::PopFont();
@@ -5300,13 +4325,14 @@ extern "C" void launcher_run(const char *root) {
             ImGui::PopStyleColor();
             if (waiting) draw_busy_overlay(ds, "", false, true);
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
-            mods_toast_draw(ds, g_font_small, s);  // an install finished: tell the player wherever they are
+            mods_toast_draw(ds, g_font_small, s / 1.5f);  // an install finished: tell the player wherever they are
             typed_before = ui_text_busy();
 
             {
                 bool ui_focus = (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0;
                 ui_cursor_use(ui_focus);
             }
+            mods_drop_overlay(s / 1.5f);  // (its and the toast's sizes are in 1080ths of the height)
             ImGui::Render();
 #ifdef __APPLE__
             ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
@@ -5353,11 +4379,12 @@ extern "C" void launcher_run(const char *root) {
     // The textures belong to the device this run used. Quit to Start Screen runs launcher_run again in the same process on a
     // new device: a stale g_art made load_art return early and drew nothing (no backdrop), and stale thumbnails the same.
     g_bg = 0, g_art = 0, g_bg_w = g_bg_h = g_art_w = g_art_h = 0;
-    g_mod_thumbs.clear();
+    mods_page_reset();
+#ifdef __APPLE__
+    g_ui_pictures.clear();
+#endif
     // The spotlight pictures are GPU textures of this device too: the next start screen loads them again. (Left as they
     // were, the next draw read freed textures: a crash on Quit to Start Screen.)
     for (SpotPic &p : g_spot_pics) p.tex = {}, p.w = p.h = 0, p.done = false, p.next = 0.0;
-    mods_manager_reset_thumbs();  // the thumbnails are reloaded (their textures went with the device)
-    g_mp.inited = false;          // and the mod list is read again on the next visit to Mods
     g_start_screen = 0;
 }

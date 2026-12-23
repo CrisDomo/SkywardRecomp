@@ -8,7 +8,7 @@ from a new file through the opening with scripted input and by hand; not played 
 
 ## Inputs
 
-The base game (NSP or cartridge dump) and update 1.0.1 (v65536), with `prod.keys`. `scripts/extract_ss.py`
+The base game (NSP or cartridge dump) and update 1.0.1 (v65536). `scripts/extract_ss.py`
 chooses the programs by their content metas, checks header signatures, each program's SHA-256 and every
 RomFS file through the update's hash tree, and writes `ExeFS/` and `RomFS/` to a new folder. The build then
 checks that folder against `assets/expected-1.0.1.json`: the identity nxnative's profile gives (`external`:
@@ -28,7 +28,7 @@ sources (`scripts/ss_env.py`). The shader translator is built from `third_party/
 Use MNG Launcher, or its engine from the repository root:
 
 ```sh
-python3 tools/mng.py build "<base>.nsp" "<update 1.0.1>.nsp" --keys prod.keys
+python3 tools/mng.py build "<base>.nsp" "<update 1.0.1>.nsp"
 python3 tools/mng.py update "<installed>.app"
 ```
 

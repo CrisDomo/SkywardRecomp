@@ -1,4 +1,4 @@
-// Runner for tools/test_mods_install.py: install/list/toggle/remove against a synthetic data root (no game files).
+// Runner for builder/crates/repotests/tests/mods_install.rs: install/list/toggle/remove against a synthetic data root (no game files).
 #include "mods/mods_install.h"
 #include "platform.h"
 
@@ -40,6 +40,20 @@ int main(int argc, char **argv) {
                                             sizeof err);
         printf("%s", ok ? "OK" : err);
         return ok ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "kept") && argc == 5) {  // kept <reason> <source> <file>
+        snprintf(err, sizeof err, "%s", argv[2]);
+        mods_note_kept_archive(err, sizeof err, atoi(argv[3]), atoi(argv[4]));
+        printf("%s", err);
+        return 0;
+    }
+    if (!strcmp(argv[1], "code") && argc == 3) {  // SKY-92: the mods that carry their own main, and what is in effect
+        ModsInstalledList list = {0};
+        mods_installed_load(argv[2], &list);
+        for (int i = 0; i < list.n; i++)
+            if (list.items[i].code) printf("%s|%s|health %d\n", list.items[i].name, list.items[i].enabled ? "on" : "off", list.items[i].health);
+        mods_installed_free(&list);
+        return 0;
     }
     if (!strcmp(argv[1], "list") && argc == 3) {
         ModsInstalledList list = {0};

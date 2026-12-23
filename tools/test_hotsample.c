@@ -1,4 +1,4 @@
-// hot_bin (runtime/hotsample.c): the function a program counter falls in. Built with -DHOTSAMPLE_TEST by test_hotsample.py.
+// hot_bin (runtime/hotsample.c): the function a program counter falls in. Built with -DHOTSAMPLE_TEST by tools/run_c_tests.sh.
 #include <stdio.h>
 #include <string.h>
 
@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
     CHECK(hot_bin(s, 0, 0x1000), -1);  // no functions
     CHECK(hot_bin(s, 1, 0x1fff), 0);
     // hot_write: the list file the sampler leaves (C1: written while the game runs, not only at a clean exit)
-    char path[512];  // in the directory test_hotsample.py passes
+    char path[512];  // in the directory tools/run_c_tests.sh passes
     snprintf(path, sizeof path, "%s/hotsample-test.out", argc > 1 ? argv[1] : ".");
     const uint64_t g[] = {0xa, 0xb, 0xc, 0xd};
     const uint32_t c[] = {5, 0, 9, 7};

@@ -45,6 +45,9 @@ uint64_t renderer_submit_seq(void);  // the backend's latest GPU submission numb
 // ... the latest it queued: the Vulkan backend's recorder thread (record.c) may still hold the last ones; waited for by
 // renderer_wait_seq, which first waits for the recorder (the Metal backend: the same as renderer_submit_seq)
 uint64_t renderer_issued_seq(void);
+// Wait until submission `seq` has completed on the GPU, always (renderer_wait_seq may defer a game fence under GPU
+// overlap; this never does). 0: nothing to wait for. objects.c's window acquire.
+void renderer_wait_gpu(uint64_t seq);
 void *backend_pool_push(void);       // (Metal) an autorelease pool around each item
 void backend_pool_pop(void *p);
 

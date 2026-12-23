@@ -1,0 +1,17 @@
+[package]
+name = "skyward-liftdiff"
+version = "0.1.0"
+edition = "2021"
+
+# The host symbols the game library imports must be in a library loaded before it: the tests run in the cdylib, the
+# executable only loads it.
+[lib]
+name = "liftdiff"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "liftdiff"
+path = "src/main.rs"
+
+[dependencies]
+skyward-image = { path = "../image" }

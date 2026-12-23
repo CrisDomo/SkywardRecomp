@@ -654,7 +654,7 @@ static int ss_arc_each(const uint8_t *a, size_t n, void (*add)(void *ctx, uint32
     }
     return (int)found;
 }
-// (end of the archive parser: tools/test_ss_shader_arc.py compiles the part above)
+// (end of the archive parser: builder/crates/repotests/tests/shader_fixtures.rs compiles the part above)
 
 // The archive's bytes, gunzipped (kept for the run: the index points into them); NULL: not there
 #include <zlib.h>

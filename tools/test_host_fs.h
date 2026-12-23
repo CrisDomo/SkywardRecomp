@@ -46,6 +46,9 @@ int rt_romfs_files;
 uint64_t rt_romfs_bytes;
 int rt_romfs_missing;
 bool romfs_layout(const char *p, RomfsLayout *l, char *why, size_t n) { abort(); }
+#ifndef HOST_FS_OWN_ROMFS_NAME_HASH  // (test_romfs_add.c defines its own)
+uint32_t romfs_name_hash(uint32_t parent, const char *name) { (void)parent; (void)name; abort(); }  // (fs.c names it in mods_add_files; the other tests add no files)
+#endif
 static const char *test_root = "no-data-root";
 const char *rt_data_root(void) { return test_root; }  // (no mods folder: the game's own files only)
 bool mods_name_disabled(const char *name) { return name && !strncmp(name, "off_", 4); }

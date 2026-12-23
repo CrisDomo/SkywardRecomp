@@ -241,6 +241,14 @@ uint32_t framegen_sched_record(VkCommandBuffer cb, VkImage color, VkImageView co
         fg.scene_prev = false;
         return 0;
     }
+    {   // No scene camera this frame (the title screen's 2D scene, a menu): nothing to interpolate either, and not a
+        // maker failure (counting it killed frame generation for the rest of the session at the title screen).
+        FrameInterpCamera cam;
+        if (!frameinterp_camera_from_projection(fg.scene.projection, &cam)) {
+            fg.scene_prev = false;
+            return 0;
+        }
+    }
     // A frame was skipped between two records (blocked, no scene, the maker off): the sequence is not consecutive,
     // so the maker's kept frame is not this one's predecessor.
     const bool reset = fg.frame.reset || !fg.scene_prev;
@@ -280,12 +288,13 @@ void framegen_sched_note_present(bool recorded) {
     fg.scene_prev = false;
 }
 
-bool framegen_sched_wants_wait_present(int display_hz) {
+bool framegen_sched_wants_wait_present(int game_hz, int display_hz) {
     fg_init();
     if (!fg.maker && fg_should_probe()) fg_select_maker();
     if (fg.env == FRAMEGEN_ENV_MEASURE || fg.env == FRAMEGEN_ENV_OFF || !fg.maker || fg.maker_dead) return false;
     FrameGenRequest r = {.setting = fg_effective_setting(g_settings.framegen), .maker_cap = fg.maker->cap,
-                         .image_budget = FRAMEGEN_IMAGE_BUDGET, .game_hz = 60, .display_hz = display_hz, .blocked = false};
+                         .image_budget = FRAMEGEN_IMAGE_BUDGET, .game_hz = game_hz > 0 ? game_hz : 60,
+                         .display_hz = display_hz, .blocked = false};
     FrameGenState st = fg.plan;  // (a scratch copy: this question must not move the mode state)
     FrameGenPlan p = framegen_plan(&st, &r);
     return p.active;  // (the mode asks for made frames on this display: FIFO, never MAILBOX dropping them)

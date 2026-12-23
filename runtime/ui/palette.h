@@ -1,6 +1,5 @@
 // The one colour palette of the launcher and the menus: blue, from the launcher backdrop's sky (runtime/ui/assets/
-// backdrop.jpg). Every colour in runtime/ui is a token from here; tools/test_ui_palette.py enforces it.
-// Tokens: docs/superpowers/specs/2026-12-01-launcher-visual-overhaul-design.md.
+// backdrop.jpg). Every colour in runtime/ui is a token from here; builder/crates/repotests/tests/text_checks2.rs enforces it.
 #pragma once
 #include "imgui.h"
 

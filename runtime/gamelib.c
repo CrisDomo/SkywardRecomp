@@ -59,6 +59,11 @@ bool gamelib_present(const char *game_dir) {
     return false;
 }
 
+bool gamelib_changed(const char *game_dir) {
+    char want[GAMELIB_FULL_ID_SIZE];
+    return g_tables && game_dir && gamelib_full_id(game_dir, want, sizeof want) && strcmp(g_tables->id, want);
+}
+
 static const GameLibTables *open_lib(const char *path, const char *want) {
 #ifdef _WIN32
     // The game code imports the runtime by the module name "skywardrecomp.exe": under another file name Windows loads a second
@@ -73,7 +78,12 @@ static const GameLibTables *open_lib(const char *path, const char *want) {
     if (!h) { snprintf(g_error, sizeof g_error, "can't load %s (error %lu)", path, GetLastError()); return NULL; }
     GameLibEntry entry = (GameLibEntry)(void *)GetProcAddress(h, GAMELIB_ENTRY);
 #else
+#ifdef __ANDROID__
+    // SDLActivity loads libmain.so into its own JNI namespace; the game code needs its host symbols there.
+    void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+#else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!h) { snprintf(g_error, sizeof g_error, "%s", dlerror()); return NULL; }
     GameLibEntry entry = (GameLibEntry)dlsym(h, GAMELIB_ENTRY);
 #endif
@@ -108,8 +118,9 @@ bool gamelib_load(const char *game_dir, char *why, size_t why_size) {
                 continue;
             }
             g_tables = open_lib(c[i], want);
-            if (g_tables) LOG("[gamelib] %s (%llu + %llu functions)\n", c[i], (unsigned long long)*g_tables->main_count,
-                              (unsigned long long)*g_tables->sdk_count);
+            if (g_tables) LOG("[gamelib] %s (%llu + %llu functions%s)\n", c[i], (unsigned long long)*g_tables->main_count,
+                              (unsigned long long)*g_tables->sdk_count,
+                              g_tables->extra_count && *g_tables->extra_count ? ", and a mod's own module" : "");
         }
     }
     if (!g_tables && why) snprintf(why, why_size, "%s", g_error);

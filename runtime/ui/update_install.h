@@ -82,6 +82,13 @@ static inline bool update_find_asset(const std::string &json, const std::string 
     }
 }
 
+// The checksum list of one release. Every release has a file of that name, and the releases list is not ordered by
+// version, so it is picked by its address, never by name alone (the first "SHA256SUMS" may be another release's).
+static inline std::string update_release_sums_url(const std::string &json, const std::string &tag) {
+    const std::string url = "https://github.com/Ramasanjaya22/SkywardRecomp/releases/download/" + tag + "/SHA256SUMS";
+    return json.find("\"" + url + "\"") == std::string::npos ? std::string() : url;
+}
+
 // The SHA256SUMS line for `filename` ("<hex>  <name>" or "<hex> *<name>", CRLF tolerated): *hex lower-case.
 static inline bool update_sha256sums_lookup(const std::string &text, const std::string &filename, std::string *hex) {
     for (size_t at = 0; at < text.size();) {

@@ -2,7 +2,7 @@
 // camera derivation, over fixed synthetic inputs. Ported after Longshot's pass order (GPL-3.0, used under MIT with the
 // copyright owner's permission): Longshot's FSR 3.1 frame interpolation. The shaders are AMD's MIT-licensed SPIR-V.
 //
-// Compiled by tools/test_frameinterp.py with -DFRAMEINTERP_SCHED_ONLY.
+// Compiled by builder/crates/repotests/tests/ctests.rs with -DFRAMEINTERP_SCHED_ONLY.
 #include "../runtime/nvn/vulkan/frameinterp.h"
 
 #include <math.h>

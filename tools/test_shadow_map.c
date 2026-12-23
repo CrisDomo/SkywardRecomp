@@ -1,6 +1,6 @@
 // The Shadows setting (issue #602): which texture is the shadow map, its scale, and the shader patch that keeps the
 // taps one texel apart (runtime/nvn/maxwell/translate.c shadow_taps). No game files, no window. Build + run:
-// tools/test_shadow_map.py.
+// builder/crates/repotests/tests/native_tests.rs.
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

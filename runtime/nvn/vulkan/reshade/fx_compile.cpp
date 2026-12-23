@@ -44,6 +44,9 @@ static std::optional<FxEffect> compile(const std::filesystem::path& path, std::o
     preprocessor.add_macro_definition("__RENDERER__", "0x20000");  // Vulkan
     preprocessor.add_macro_definition("__RESHADE_PERMUTATION__", "0");
     preprocessor.add_macro_definition("__RESHADE_PERFORMANCE_MODE__", "0");
+    // This runtime fills source = "skyward_palette" / "skyward_palette_flags" (fx_runtime.cpp update_sources): an
+    // effect can test for it and keep working on runtimes without them.
+    preprocessor.add_macro_definition("SKYWARD_GAME_PALETTE", "1");
     preprocessor.add_macro_definition("BUFFER_WIDTH", std::to_string(options.width));
     preprocessor.add_macro_definition("BUFFER_HEIGHT", std::to_string(options.height));
     preprocessor.add_macro_definition("BUFFER_RCP_WIDTH", "(1.0 / BUFFER_WIDTH)");

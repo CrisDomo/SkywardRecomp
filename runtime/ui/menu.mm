@@ -21,6 +21,7 @@
 #include "osk.h"
 #include "pad_nav.h"
 #include "cursor.h"
+#include "assets/fonts_data.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -33,6 +34,8 @@ extern "C" void vk_overlay_end(void *window_cmd, void *cmd);
 #endif
 
 extern "C" {
+#include "../autocal.h"  // the first-run calibration / the Recalibrate row
+#include "../bench_hud.h"
 #include "../hle.h"
 #include "../settings.h"
 #include "nvn/gpu_caps.h"
@@ -43,10 +46,14 @@ extern "C" {
 extern "C" void input_cursor_show(void);  // runtime/hle/input.c (main thread: this is the event loop's)
 void input_reset(void);
 extern "C" void difficulty_draw(float scale);  // difficulty.mm
+extern "C" void randomizer_draw(float scale);  // randomizer.mm (SKY-94)
 extern "C" void cheats_draw(float scale);  // cheats.mm
-#if defined(__linux__) && defined(__x86_64__)
-extern "C" void fsr_install_menu_row(void);  // fsr_install.mm: "Install FSR 4", only while FSR's library is missing
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
+extern "C" void fsr_install_menu_row(void);   // fsr_install.mm: "Install FSR", only while FSR's library is missing
+extern "C" void dlss_install_menu_row(void);  // fsr_install.mm: "Install DLSS", on an NVIDIA GPU without its runtime
 #endif
+extern "C" void audio_output_apply(void);  // runtime/services/audio.c: the Sound output row applies at once
+extern "C" int movie_av1_cpu_available(void);  // runtime/hle/movie.c: an AV1 CPU decoder (dav1d) in this FFmpeg build
 void controls_tab_draw(float scale);  // controls_ui.mm
 void build_page(float scale);  // build_page.mm (start screen only)
 void support_draw(float scale);  // support.mm (start screen only)
@@ -174,6 +181,7 @@ extern "C" bool menu_input_captured(void) { return capturing(); }
 
 bool menu_handle_event(const SDL_Event *e) {
     static bool back_down, start_down;
+    if (mods_drop_event(e)) return true;  // (a mod dropped on the game: installed, used from the next start)
     if (g_open.load() && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
@@ -238,12 +246,17 @@ bool menu_handle_event(const SDL_Event *e) {
         float v = e->gaxis.value / 32767.0f;
         QEvent q = {};
         q.kind = QEvent::ANALOG;
+        // A page that owns the stick (shell.mm sf_pad_claim_stick, Calibrate sticks) reads the stick itself: the
+        // menu's LStick nav keys would otherwise scroll the focus while the player tunes the deadzone.
+        bool stick_owned = sf_pad_stick_claimed();
         switch (e->gaxis.axis) {
         case SDL_GAMEPAD_AXIS_LEFTX:
+            if (stick_owned) break;
             q.key = ImGuiKey_GamepadLStickLeft; q.value = v < -0.3f ? -v : 0; push(q);
             q.key = ImGuiKey_GamepadLStickRight; q.value = v > 0.3f ? v : 0; push(q);
             break;
         case SDL_GAMEPAD_AXIS_LEFTY:
+            if (stick_owned) break;
             q.key = ImGuiKey_GamepadLStickUp; q.value = v < -0.3f ? -v : 0; push(q);
             q.key = ImGuiKey_GamepadLStickDown; q.value = v > 0.3f ? v : 0; push(q);
             break;
@@ -354,19 +367,20 @@ static void init(void) {
         if (!g_font) g_font = io.Fonts->AddFontFromFileTTF(p, 38, &cfg);
         if (g_font && !g_font_big) { ImFontConfig b = cfg; b.FontNo = 0; g_font_big = io.Fonts->AddFontFromFileTTF(p, 52, &b); }
     }
-    // the menu window itself: Baloo 2 SemiBold, as on the start screen (shipped, OFL), at its Settings window's sizes; the
-    // FPS counter, overlays and on-screen keyboard keep the fonts above
-    char baloo[1024];
-    if (const char *f = getenv("LARECOMP_MENU_FONT")) strlcpy(baloo, f, sizeof baloo);  // (test) another weight / face
-    if (getenv("LARECOMP_MENU_FONT") || rt_resource("Baloo2-SemiBold.ttf", "third_party/fonts/Baloo2/Baloo2-SemiBold.ttf", baloo, sizeof baloo)) {
-        g_menu_font = io.Fonts->AddFontFromFileTTF(baloo, 38, &cfg);
-        g_menu_font_big = io.Fonts->AddFontFromFileTTF(baloo, 52, &cfg);
-        g_menu_caption = io.Fonts->AddFontFromFileTTF(baloo, 26, &cfg);
-    }
+    // the menu window itself: Baloo 2 SemiBold, as on the start screen (embedded: runtime/ui/assets/fonts_data.h), at its
+    // Settings window's sizes; the FPS counter, overlays and on-screen keyboard keep the fonts above
+    const char *test_font = getenv("LARECOMP_MENU_FONT");  // (test) another weight / face, from a file
+    ImFontConfig baloo = cfg;
+    baloo.FontDataOwnedByAtlas = false;  // (the array is static)
+    auto ui_font = [&](float size) {
+        return test_font ? io.Fonts->AddFontFromFileTTF(test_font, size, &cfg)
+                         : io.Fonts->AddFontFromMemoryTTF(kUiBaloo2, sizeof kUiBaloo2, size, &baloo);
+    };
+    g_menu_font = ui_font(38);
+    g_menu_font_big = ui_font(52);
+    g_menu_caption = ui_font(26);
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
-    if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
-    if (!g_menu_caption) g_menu_caption = g_menu_font;
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -402,6 +416,11 @@ static void tab_display(void) {
     opt_begin("##video", scale);
     opt_section("Recommended");
     {   // picking a tier applies it at once; on macOS, show Custom whenever individual rows diverge from Low/Medium/High
+        static int tier = -1;
+        if (tier < 0) tier = g_gpu_tier;
+        int choice = tier, nopts = 3;
+        const char *const *names = g_gpu_tier_names;
+        char d[400];
 #ifdef __APPLE__
         bool has_t = gpu_caps_best_temporal() >= 0;
         int cur = 3;  // Custom
@@ -419,20 +438,8 @@ static void tab_display(void) {
                      g_settings.ao_quality == AO_HIGH && g_settings.anisotropy == 16)
                 cur = GPU_TIER_HIGH;
         }
-        static const char *presets[] = {"Low", "Medium", "High", "Custom"};
-        char d[400];
-        snprintf(d, sizeof d, "Sets resolution, upscaler, anti-aliasing, shadows, ambient occlusion and the frame rate "
-                 "in one go. This Mac's GPU is detected as %s. Low: lightest. High: sharpest. The screen filter and "
-                 "the window are left as they are.",
-                 g_gpu_tier_names[g_gpu_tier]);
-        int nopts = cur == 3 ? 4 : 3;
-        if (opt_choice("Quality preset", &cur, presets, nopts, g_gpu_tier, d, false) && cur < 3)
-            settings_apply_recommended(cur, gpu_caps_best_temporal()), settings_save();
-#else
-        static int tier = -1;
-        if (tier < 0) tier = g_gpu_tier;
-        char d[400];
-#ifdef __APPLE__
+        static const char *const presets[] = {"Low", "Medium", "High", "Custom"};
+        names = presets, choice = cur, nopts = cur == 3 ? 4 : 3;
         snprintf(d, sizeof d, "Sets resolution, upscaler, anti-aliasing, shadows, ambient occlusion and the frame rate "
                  "in one go. This Mac's GPU is detected as %s. Low: lightest. High: sharpest. The screen filter and "
                  "the window are left as they are.",
@@ -444,15 +451,18 @@ static void tab_display(void) {
                  "The screen filter and the window are left as they are.",
                  g_gpu_tier_names[g_gpu_tier]);
 #endif
-        if (opt_choice("Quality preset", &tier, g_gpu_tier_names, 3, g_gpu_tier, d, false))
-            settings_apply_recommended(tier, gpu_caps_best_temporal()), settings_save();
-#endif
+        if (opt_choice("Quality preset", &choice, names, nopts, g_gpu_tier, d, false) && choice < 3)
+            settings_apply_recommended(choice, gpu_caps_best_temporal()), settings_save();
     }
     opt_section("Display");
     const char *aspects[] = {"Unlocked", "Original 16:9"};
     opt_choice("Aspect ratio", &g_settings.aspect, aspects, 2, ASPECT_UNLOCKED,
                "Unlocked: the view fills the window, so wider windows show more - up to ultrawide. Original 16:9: "
                "the game's own framing, with bars.");
+    opt_toggle("HUD at screen edges", &g_settings.hud_edges, false,
+               "Experimental. Ultrawide: the HUD in play (hearts, counters, icons) moves to the sides of the screen instead of "
+               "staying in the middle 16:9 area. Menus stay whole, and their bars reach the screen edges. Needs Unlocked aspect "
+               "ratio.");
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
         g_settings.fullscreen = fs;
@@ -483,9 +493,6 @@ static void tab_display(void) {
         }
     }
     opt_section("Performance");
-#ifndef __APPLE__
-    opt_restart_next();
-#endif
     {
         bool vsync = __atomic_load_n(&g_settings.vsync, __ATOMIC_RELAXED);
 #ifdef __APPLE__
@@ -493,8 +500,7 @@ static void tab_display(void) {
         const char *vsync_desc = "On: the picture waits for the display (no tearing). Off: lower latency, may tear.";
 #else
         const bool vsync_def = false;
-        const char *vsync_desc = "On: the picture waits for the display (no tearing). Off: as fast as the display allows. "
-                                 "Applies on the next launch.";
+        const char *vsync_desc = "On: the picture waits for the display (no tearing). Off: as fast as the display allows.";
 #endif
         if (opt_toggle("V-Sync", &vsync, vsync_def, vsync_desc)) {
             __atomic_store_n(&g_settings.vsync, vsync, __ATOMIC_RELAXED);
@@ -508,26 +514,36 @@ static void tab_display(void) {
         settings_save();
 #endif
     {   // display order -> FPS_* (settings.h)
-        static const char *fps[] = {"Auto", "30", "60", "90 (experimental)", "120 (experimental)", "Unlocked (experimental)"};
-        static const int fps_value[] = {FPS_AUTO, FPS_30, FPS_60, FPS_90, FPS_120, FPS_UNLOCKED};
-        enum { NFPS = 6 };  // (4: no 90 / 120 / Unlocked in the menu; the ini still takes them)
+        static const char *fps[] = {"Auto", "30", "60", "90", "120", "144", "240", "Unlocked"};
+        static const int fps_value[] = {FPS_AUTO, FPS_30, FPS_60, FPS_90, FPS_120, 144, 240, FPS_UNLOCKED};
+        enum { NFPS = 8 };  // (the ini takes any rate in 24..240)
         int fi = 0;
         for (int i = 0; i < NFPS; i++) if (fps_value[i] == g_settings.fps_target) fi = i;
         if (opt_choice("Frame rate", &fi, fps, NFPS, 0,
-                       "Auto: the game's own choice (60, or 30 when frames don't fit). 30 / 60: held there. 90 / 120: "
-                       "faster than the Switch, for high refresh displays. Unlocked: as fast as your PC runs, up to 240. "
-                       "Experimental: some game systems may not keep their speed. Over your "
-                       "display's refresh rate the image can tear. At 60-120, a PC that can't keep up shows fewer frames, at the game's real speed.", false))
+                       "Auto: the game's own choice (60, or 30 when frames don't fit). 30 / 60: held there. 90 / 120 / "
+                       "144 / 240: faster than the Switch, for high refresh displays. Unlocked: as fast as your PC runs, "
+                       "up to 240. Over your display's refresh rate the image can tear. A PC that can't keep up shows "
+                       "fewer frames, at the game's real speed.", false))
             g_settings.fps_target = fps_value[fi];
+    }
+    {   // First-run calibration (runtime/autocal.c) is also a row: measure again after a GPU, display or preset change
+        static char why[320];
+        if (!why[0] || strncmp(why, g_settings.autocal_plan, 10))
+            snprintf(why, sizeof why,
+                     "Measures this machine again (a few seconds, in game) and keeps the internal resolution and "
+                     "anti-aliasing that hold the display's frame rate. It runs once by itself on a new install; this "
+                     "repeats it, after a GPU, display or ReShade change. Last: %s, %.0f fps (p95).",
+                     g_settings.autocal_plan[0] ? g_settings.autocal_plan : "-", (double)g_settings.autocal_fps);
+        if (opt_action("Recalibrate video settings", "", why)) autocal_request();
     }
     // (Free camera and ZR sword rows live on the Controls tab: rows are grouped by topic, SKY-13)
 
     opt_section("Upscaling");
     // display order -> RES_* (the ini / enum order predates the menu order)
-    // (1x-2x only: 3x/4x render targets are not optimised yet - 4x ran out of GPU memory and broke the picture for players; 0.8.5 hides them)
-    // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-2x; user 2026-10-11)
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2};
+    // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
+    // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
+    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x", "3x", "4x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
     enum { RES_MATCH_AT = 3 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
     bool native_aa = gpu_caps_selected_native_aa();  // the stored Native AA while this device can run it
@@ -543,7 +559,7 @@ static void tab_display(void) {
         renderer_get_scale(&sx, &sy);
         char d[400];
         int n = snprintf(d, sizeof d, "How sharp the 3D image is. Match display: your screen's own resolution. Dynamic: "
-                                      "as sharp as your GPU keeps at full speed. 1x-2x: the Switch's 1080p times that%s. "
+                                      "as sharp as your GPU keeps at full speed. 1x-4x: the Switch's 1080p times that%s. "
                                       "75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering at "
                                       "%.0f x %.0f.", g_gpu_integrated ? " (1x: 720p on this GPU)" : "", 1920.0 * sx, 1080.0 * sy);
         if (g_settings.res_mode == RES_DYNAMIC)
@@ -622,7 +638,7 @@ static void tab_display(void) {
             g_settings.upscaler = on ? UPSCALE_FSR : UPSCALE_SHARP;
             g_settings.upscaler_auto = false;
         }
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
         fsr_install_menu_row();
 #endif
         on = gpu_caps_selected_is(GPU_ENGINE_DLSS);
@@ -642,6 +658,9 @@ static void tab_display(void) {
             g_settings.upscaler = on ? UPSCALE_DLSS : UPSCALE_SHARP;
             g_settings.upscaler_auto = false;
         }
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !defined(__ANDROID__)
+        dlss_install_menu_row();
+#endif
     }
 #endif
 #ifndef __APPLE__
@@ -795,13 +814,38 @@ static void tab_audio(void) {
     if (opt_slider("Volume", &pct, 0, 200, 5, 100, "%g%%",
                    "The game's volume. 100% is the game's own level; above it, louder."))
         g_settings.volume = pct / 100.0f;
+    float music = roundf(g_settings.music_volume * 100);
+    if (opt_slider("Music", &music, 0, 200, 5, 100, "%g%%",
+                   "Background music, battle music and fanfares, on top of Volume. 100% is the game's own mix."))
+        g_settings.music_volume = music / 100.0f;
+    float effects = roundf(g_settings.effects_volume * 100);
+    if (opt_slider("Effects", &effects, 0, 200, 5, 100, "%g%%",
+                   "Every other sound: effects and voices, on top of Volume. 100% is the game's own mix."))
+        g_settings.effects_volume = effects / 100.0f;
+    opt_toggle("Battle music", &g_settings.battle_music, true,
+               "Off: enemies near Link don't switch to battle music, so the area's music keeps playing. Bosses and "
+               "flying keep theirs.");
+    static const char *sound_out[] = {"Stereo", "Mono", "5.1 surround", "7.1 surround"};  // (AUDIO_OUT_*)
+    if (opt_choice("Sound output", &g_settings.audio_output, sound_out, 4, AUDIO_OUT_STEREO,
+                   "The speakers you have. 5.1 and 7.1 need an audio device with that many channels; with fewer, "
+                   "stereo is used. The game mixes 5.1 at most: 7.1 spreads its surround channels over the side and "
+                   "rear speakers. Applies at once."))
+        audio_output_apply();
     opt_toggle("Room reverb", &g_settings.reverb, true,
                "The game's echo in caves, dungeons and big rooms.");
     opt_toggle("Movie audio", &g_settings.movie_audio, true,
                "Sound in the game's movies (the opening and the ending). Applies the next time a movie starts.");
+    {
+        const bool av1 = movie_av1_cpu_available();
+        if (!av1) opt_disable_next();
+        if (opt_toggle("Movie AV1 video (CPU)", &g_settings.movie_av1, false,
+                       "Decodes AV1 video in the game's movies on the CPU (dav1d). Off: only the movie video codecs "
+                       "already supported (VP9, VP8, H.264). Applies the next time a movie starts."))
+            settings_save();
+    }
     opt_section("Defaults");
-    if (opt_reset_page("Puts the volume, reverb and movie audio back."))
-        settings_reset_audio(), settings_save();
+    if (opt_reset_page("Puts the volume, music, effects, battle music, sound output, reverb and movie audio back."))
+        settings_reset_audio(), settings_save(), audio_output_apply();
     opt_end();
 }
 
@@ -879,7 +923,6 @@ static void tab_quit(float scale, bool in_game) {
     opt_end();
 }
 
-extern "C" void mods_toast_draw(ImVec2 display, ImFont *font, float scale);  // (launcher.mm: install finished)
 // ---- reusing the overlay's last drawing (LARECOMP_OVERLAY_CACHE=0: off, a new ImGui frame every present as before)
 // While only the FPS counter and / or the run timer are up (no menu, no input, nothing interactive or animated), the
 // overlay draws the same thing frame after frame: ImGui's NewFrame + layout + Render then run for nothing on the
@@ -891,20 +934,6 @@ extern "C" void mods_toast_draw(ImVec2 display, ImFont *font, float scale);  // 
 static int g_ov_cache = -1;
 static char g_ov_key[96];
 static int g_ov_same;  // frames built in a row with g_ov_key
-static float g_fps_dt[60];
-static int g_fps_n, g_fps_i;
-static double g_fps_sum, g_fps_shown, g_fps_at;
-static void fps_note(double now, float dt) {
-    if (g_fps_n == 60) g_fps_sum -= g_fps_dt[g_fps_i];
-    else g_fps_n++;
-    g_fps_dt[g_fps_i] = dt;
-    g_fps_sum += dt;
-    g_fps_i = (g_fps_i + 1) % 60;
-    if (now - g_fps_at >= 0.5 || now < g_fps_at) {
-        g_fps_at = now;
-        g_fps_shown = g_fps_sum > 0 ? g_fps_n / g_fps_sum : 0;
-    }
-}
 
 // Reboot (runtime/main.c): the game is gone - menu and name dialog close; the ImGui context stays.
 RT_ON_RESET(menu_reset) {
@@ -976,8 +1005,8 @@ extern "C" int menu_keyboard_run(const char *initial, int max_len, char *out, in
 // The pages of each surface, into the shell (shell.mm). In game: the settings pages plus Mods and Quit. On the start
 // screen: Prelaunch first, no Quit, and the launcher's own Saves page. Ids and order are the rail's.
 static void add_page(unsigned surface, const char *id, const char *label, int icon, ShellBuildFn build, int flags,
-                     int legacy_id) {
-    ShellPage p = {id, label, icon, build, flags, legacy_id};
+                     int legacy_id, const char *group = NULL, int group_icon = SHELL_ICON_NONE) {
+    ShellPage p = {id, label, icon, build, flags, legacy_id, group, group_icon};
     shell_page_add(surface, &p);
 }
 static void page_video(float) { tab_display(); }
@@ -990,23 +1019,25 @@ static bool tabs_body(float scale, ImFont *font, ImFont *font_big, bool in_game,
                       void (*save_data)(float), void (*files)(float)) {
     unsigned surface = in_game ? SHELL_IN_GAME : SHELL_LAUNCHER;
     shell_pages_reset(surface);
-    if (!in_game && prelaunch) add_page(surface, "prelaunch", "Prelaunch", SHELL_ICON_FOLDER, prelaunch, 0, -1);
-    if (!in_game && files) add_page(surface, "files", "Game Files", SHELL_ICON_FOLDER, files, 0, -2);
-    add_page(surface, "video", "Video", SHELL_ICON_VIDEO, page_video, 0, 0);
+    // Six rail entries (+ Quit in game): Game, Graphics, Audio, Controls, Saves, Mods. A group's pages are tabs (shell.mm);
+    // each page keeps its id and legacy id (test hooks, the start screen's shortcuts). Support is the start screen's
+    // own button, not a page.
+    const char *game = "Game", *mods = "Mods";
+    add_page(surface, "general", "General", SHELL_ICON_SLIDER, difficulty_draw, 0, 6, game, SHELL_ICON_SLIDER);
+    if (!in_game && files) add_page(surface, "files", "Game Files", SHELL_ICON_FOLDER, files, 0, -2, game);
+    if (!in_game && prelaunch) add_page(surface, "prelaunch", "Folders", SHELL_ICON_FOLDER, prelaunch, 0, -1, game);
+    if (in_game) add_page(surface, "cheats", "Cheats", SHELL_ICON_WRENCH, page_cheats, 0, 2, game);
+    if (!in_game) add_page(surface, "build", "Build", SHELL_ICON_WRENCH, build_page, 0, 12, game);
+    add_page(surface, "video", "Video", SHELL_ICON_VIDEO, page_video, 0, 0, "Graphics");
     add_page(surface, "audio", "Audio", SHELL_ICON_AUDIO, page_audio, 0, 1);
-    if (in_game) add_page(surface, "cheats", "Cheats", SHELL_ICON_WRENCH, page_cheats, 0, 2);
-    add_page(surface, "general", "General", SHELL_ICON_SLIDER, difficulty_draw, 0, 6);
     add_page(surface, "controls", "Controls", SHELL_ICON_GAMEPAD, controls_tab_draw, 0, 8);
     if (in_game) add_page(surface, "saves", "Saves", SHELL_ICON_SAVE, page_saves, 0, 10);
     else if (save_data) add_page(surface, "saves", "Saves", SHELL_ICON_SAVE, save_data, 0, 10);
-    add_page(surface, "mods", "Mods", SHELL_ICON_MOD, mods_tab_draw, 0, 11);
-    if (!in_game) add_page(surface, "textures", "Textures", SHELL_ICON_TEX, textures_draw, 0, 14);
-    add_page(surface, "visuals", "Visuals", SHELL_ICON_FX, visuals_draw, 0, 15);
+    add_page(surface, "mods", "Mods", SHELL_ICON_MOD, mods_tab_draw, 0, 11, mods, SHELL_ICON_MOD);
+    if (!in_game) add_page(surface, "textures", "Textures", SHELL_ICON_TEX, textures_draw, 0, 14, mods);
+    add_page(surface, "visuals", "Shaders", SHELL_ICON_FX, visuals_draw, 0, 15, mods);
+    add_page(surface, "randomizer", "Randomizer", SHELL_ICON_MOD, randomizer_draw, 0, 16, mods);
     if (in_game) add_page(surface, "quit", "Quit", SHELL_ICON_EXIT, page_quit, 0, 9);
-    else {
-        add_page(surface, "build", "Build", SHELL_ICON_WRENCH, build_page, 0, 12);
-        add_page(surface, "support", "Support", SHELL_ICON_HEART, support_draw, 0, 13);
-    }
     int n = 0;
     const ShellPage *pages = shell_pages(surface, &n);
     if (s_want_first_page && n) shell_select(surface, pages[0].id);
@@ -1034,10 +1065,30 @@ bool menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, ImFont *font_ca
     return back;
 }
 
-// Whether menu_render draws anything: the menu, the name entry, the FPS counter, the free-camera indicator, or a mod
+extern "C" const float *vk_shot_crop(void);  // device.c: the present crop {x, y, w, h} in uv, bars outside it
+
+// Where a corner overlay goes: inside the picture, not at the window edge (with an unlocked aspect ratio, FSR scaling or
+// a widescreen crop the picture is smaller than the window and a corner of the window can be a black bar). The crop's y
+// origin direction is not assumed: the two vertical bars are the same size either way.
+static ImVec2 overlay_corner(ImVec2 display, float scale) {
+    const float *c = vk_shot_crop();
+    float l = 0.0f, r = 0.0f, y = 0.0f;
+    if (c && c[2] > 0.01f && c[3] > 0.01f) {
+        l = c[0], r = 1.0f - (c[0] + c[2]);
+        const float top = c[1], bottom = 1.0f - (c[1] + c[3]);
+        y = top < bottom ? top : bottom;
+        if (l < 0.0f) l = 0.0f;
+        if (r < 0.0f) r = 0.0f;
+        if (y < 0.0f) y = 0.0f;
+    }
+    const float margin = 18.0f * scale < 14.0f ? 14.0f : 18.0f * scale;  // (never tighter than 14 px at 1080p)
+    return ImVec2(display.x * (1.0f - r) - margin, display.y * y + margin);
+}
+
+// Whether menu_render draws anything: the menu, the name entry, the benchmark overlay, the free-camera indicator, or a mod
 // install toast.
 static bool render_needed(bool open, bool kbd, bool note) {
-    return open || kbd || note || g_settings.show_fps || g_settings.free_cam;
+    return open || kbd || note || g_settings.show_fps;
 }
 
 #ifdef __APPLE__
@@ -1072,26 +1123,25 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     if (g_ov_cache < 0) g_ov_cache = !getenv("LARECOMP_OVERLAY_CACHE") || atoi(getenv("LARECOMP_OVERLAY_CACHE")) != 0;
     char key[sizeof g_ov_key];
     key[0] = 0;
-    // Free camera's badge: two seconds after each toggle (the L tap that switches it), then it fades out so it
-    // doesn't sit over the picture for the whole session.
-    bool fc_act = input_free_cam_active();
-    static bool fc_was;
-    static double fc_at = -1e9;
-    if (fc_act != fc_was) fc_was = fc_act, fc_at = now;
-    float fc_a = 0;
-    if (g_settings.free_cam) {
-        double left = 2.0 - (now - fc_at);
-        if (left > 0) fc_a = left < 0.5 ? (float)(left / 0.5) : 1.0f;
-    }
+    // Free camera's badge: shown while the Controls tab's "Free camera look" is on. Nothing toggles it in game any more
+    // (a short L / LB press used to), so there is no toggle moment to announce - the badge just says the stick steers
+    // the camera, and it goes away when the setting is switched off.
+    const float fc_a = g_settings.free_cam ? 1.0f : 0.0f;
+    const bool fc_act = g_settings.free_cam;
+    // The benchmark overlay's numbers, sampled before the cache key: they are part of it, so a new reading redraws.
+    BenchHud hud = {0};
+    if (g_settings.show_fps) bench_hud_frame(io.DeltaTime), bench_hud_read(&hud);
     if (g_ov_cache) {
-        fps_note(now, io.DeltaTime);
-        // (only the FPS counter / free-camera indicator; input only reaches ImGui while the menu or the name entry is up)
+        // (only the benchmark overlay / free-camera indicator; input only reaches ImGui while the menu or the name entry is up)
         if (!open && !kbd) {
             pthread_mutex_lock(&q_lock);
             bool events = !q_events.empty();
             pthread_mutex_unlock(&q_lock);
-            if (!events) snprintf(key, sizeof key, "%.0fx%.0f fps %d %.0f | fc %d", tw, th, (int)g_settings.show_fps,
-                                  g_settings.show_fps ? g_fps_shown : 0.0, (int)(fc_a * 8));
+            if (!events) snprintf(key, sizeof key, "%.0fx%.0f fps %d %.0f cpu %.0f gpu %.0f mem %llu %llu | fc %d", tw, th,
+                                  (int)g_settings.show_fps, g_settings.show_fps ? hud.fps : 0.0,
+                                  g_settings.show_fps ? hud.cpu_pct : 0.0f, g_settings.show_fps ? hud.gpu_pct : 0.0f,
+                                  (unsigned long long)(g_settings.show_fps ? hud.rss : 0),
+                                  (unsigned long long)(g_settings.show_fps ? hud.vram : 0), (int)(fc_a * 8));
         }
         ImDrawData *dd = ImGui::GetDrawData();
         if (key[0] && g_ov_same >= 3 && !strcmp(key, g_ov_key) && dd && dd->Valid) {
@@ -1144,26 +1194,38 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui::NewFrame();
 
     if (g_settings.show_fps) {
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16 * scale, 16 * scale), 0, ImVec2(1, 0));
-        ImGui::SetNextWindowBgAlpha(0.5f);
-        ImGui::Begin("##fps", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::Text("%.0f fps", g_ov_cache ? g_fps_shown : io.Framerate);
+        // One small line for benchmarks: fps, the process's CPU share, the GPU's busy share, RAM, VRAM. A platform that
+        // cannot report one of them prints "-" (see runtime/bench_hud.h) instead of a number that means nothing.
+        char ram[16], vram[16];
+        bench_size(hud.rss, ram, sizeof ram);
+        bench_size(hud.vram, vram, sizeof vram);
+        char line[128];
+        if (hud.cpu_ready && hud.gpu_ready && hud.vram_ready)
+            snprintf(line, sizeof line, "%.0f fps  cpu %.0f%%  gpu %.0f%%  ram %s  vram %s", hud.fps,
+                     hud.cpu_pct < 0 ? 0.0f : hud.cpu_pct, hud.gpu_pct, ram, vram);
+        else if (hud.cpu_ready && hud.gpu_ready)
+            snprintf(line, sizeof line, "%.0f fps  cpu %.0f%%  gpu %.0f%%  ram %s", hud.fps,
+                     hud.cpu_pct < 0 ? 0.0f : hud.cpu_pct, hud.gpu_pct, ram);
+        else if (hud.cpu_ready)
+            snprintf(line, sizeof line, "%.0f fps  cpu %.0f%%  ram %s", hud.fps, hud.cpu_pct < 0 ? 0.0f : hud.cpu_pct, ram);
+        else snprintf(line, sizeof line, "%.0f fps  ram %s", hud.fps, ram);
+        ImGui::SetNextWindowPos(overlay_corner(io.DisplaySize, scale), 0, ImVec2(1, 0));
+        ImGui::SetNextWindowBgAlpha(0.45f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6 * scale, 3 * scale));
+        ImGui::Begin("##bench", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+        // A little smaller than the UI font, requested for this one draw (the type scale rule allows no window font
+        // scaling): it sits over the picture for a whole session.
+        const float bfs = ImGui::GetFontSize() * 0.85f;
+        const ImVec2 bat = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(line).x * 0.85f, bfs));
+        ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), bfs, bat, PAL_TEXT, line);
         ImGui::End();
+        ImGui::PopStyleVar();
     }
-    if (fc_a > 0) {
-        // (below the FPS counter when shown; same top-right corner otherwise)
-        float y = 16 * scale;
-        if (g_settings.show_fps) y += ImGui::GetFontSize() + 2 * ImGui::GetStyle().WindowPadding.y + 8 * scale;
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16 * scale, y), 0, ImVec2(1, 0));
-        ImGui::SetNextWindowBgAlpha(0.5f * fc_a);
-        ImGui::Begin("##freecam", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                           ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::PushStyleColor(ImGuiCol_Text, PAL_WHITE_V4_A(fc_a));
-        ImGui::Text("FREECAM %s", fc_act ? "ON" : "OFF");
-        ImGui::PopStyleColor();
-        ImGui::End();
-    }
+    // The free camera's badge is hidden while it is on (it is a default-on control now, and the badge covered the
+    // corner of play): it only appears when the setting is off, to say the camera is not steering.
+    (void)fc_act;
 
     if (note) mods_toast_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont(), scale);
     if (open) {
@@ -1199,6 +1261,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     } else {
         ui_cursor_use(false);
     }
+    if (open) mods_drop_overlay(scale);
     ImGui::Render();
     g_text_busy = open && ui_text_busy();
 #ifdef __APPLE__

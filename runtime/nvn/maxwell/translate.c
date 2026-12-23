@@ -55,44 +55,6 @@ static void sp(Str *s, const char *fmt, ...) {
     s->len += n;
 }
 
-// The per-draw tint's recolour mode (ltint[0].w < 0; LA's Cosmetics tab, nothing sets it now): an HSV change of the
-// output colour, in its gamma encoding: for colours whose hue is within ltint[1].y of ltint[1].x (>= 0.5: any) and
-// saturation >= ltint[1].z, the hue goes to ltint[1].x + ltint[0].x + (its distance from ltint[1].x) * ltint[1].w
-// (turns: .w = 1 a plain shift, < 1 also pulls the hues together), saturation * .y, value * .z (kept <= 1 unless it
-// was above). The shading stays: only the colour moves. ltint[2] / [3] (ltint[2].w < 0): a second such change with
-// its own hue window, made from the same colour (a draw blending two recoloured maps, e.g. grass and sand: each keeps
-// its own; where both windows take a colour, the two results are averaged by weight). `c` is the colour target's
-// expression ("c0" / "o.c0"), v3 / v4 the vector types ("vec3" / "float3").
-static void emit_recolour_window(Str *s, const char *v3, const char *v4, int k, const char *r, const char *m) {
-    // (rc_hh0 / rc_ss0 / rc_vv0: the colour's HSV) -> r: the changed colour (linear), m: its weight
-    sp(s, "    float rc_sd%d = fract(rc_hh0 - ltint[%d].x + 0.5f) - 0.5f, rc_dh%d = abs(rc_sd%d);\n", k, k + 1, k, k);
-    sp(s, "    float %s = (ltint[%d].y >= 0.5f ? 1.0f : 1.0f - smoothstep(ltint[%d].y * 0.6f, ltint[%d].y, rc_dh%d)) *\n"
-          "              smoothstep(ltint[%d].z * 0.5f, ltint[%d].z + 1e-4f, rc_ss0);\n", m, k + 1, k + 1, k + 1, k, k + 1, k + 1);
-    sp(s, "    float rc_hh%d = fract(ltint[%d].x + ltint[%d].x + rc_sd%d * ltint[%d].w), rc_ss%d = clamp(rc_ss0 * ltint[%d].y, 0.0f, 1.0f);\n",
-       k + 1, k + 1, k, k, k + 1, k + 1, k);
-    sp(s, "    float rc_vv%d = min(rc_vv0 * ltint[%d].z, max(rc_vv0, 1.0f));\n", k + 1, k);
-    sp(s, "    %s rc_k%d = clamp(abs(fract(%s(rc_hh%d) + %s(1.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - %s(3.0f)) - %s(1.0f), "
-          "%s(0.0f), %s(1.0f));\n", v3, k, v3, k + 1, v3, v3, v3, v3, v3);
-    sp(s, "    %s %s = pow(rc_vv%d * mix(%s(1.0f), rc_k%d, %s(rc_ss%d)), %s(2.2f));\n", v3, r, k + 1, v3, k, v3, k + 1, v3);
-    (void)v4;
-}
-
-static void emit_recolour(Str *s, const char *c, const char *v3, const char *v4) {
-    sp(s, "  else if (ltint[0].w < 0.0f) {\n");
-    sp(s, "    %s rc_g = pow(max(%s.rgb, %s(0.0f)), %s(1.0f / 2.2f));\n", v3, c, v3, v3);
-    sp(s, "    %s rc_K = %s(0.0f, -1.0f / 3.0f, 2.0f / 3.0f, -1.0f);\n", v4, v4);
-    sp(s, "    %s rc_p = mix(%s(rc_g.b, rc_g.g, rc_K.w, rc_K.z), %s(rc_g.g, rc_g.b, rc_K.x, rc_K.y), %s(step(rc_g.b, rc_g.g)));\n", v4, v4, v4, v4);
-    sp(s, "    %s rc_q = mix(%s(rc_p.x, rc_p.y, rc_p.w, rc_g.r), %s(rc_g.r, rc_p.y, rc_p.z, rc_p.x), %s(step(rc_p.x, rc_g.r)));\n", v4, v4, v4, v4);
-    sp(s, "    float rc_d = rc_q.x - min(rc_q.w, rc_q.y);\n");
-    sp(s, "    float rc_hh0 = abs(rc_q.z + (rc_q.w - rc_q.y) / (6.0f * rc_d + 1e-6f)), rc_ss0 = rc_d / (rc_q.x + 1e-6f), rc_vv0 = rc_q.x;\n");
-    emit_recolour_window(s, v3, v4, 0, "rc_r", "rc_m");
-    sp(s, "    if (ltint[2].w < 0.0f) {\n");
-    emit_recolour_window(s, v3, v4, 2, "rc_r2", "rc_m2");
-    sp(s, "      float rc_w = rc_m + rc_m2;\n");
-    sp(s, "      if (rc_w > 0.0f) { rc_r = (rc_r * rc_m + rc_r2 * rc_m2) / rc_w; rc_m = min(rc_w, 1.0f); }\n    }\n");
-    sp(s, "    %s.rgb = mix(%s.rgb, rc_r, %s(rc_m));\n  }\n", c, c, v3);
-}
-
 typedef struct {
     const uint8_t *code;   // first instruction group
     size_t ninsts;         // number of 8-byte words to scan
@@ -616,9 +578,11 @@ static bool writes_reg(uint64_t w, int reg) {
 
 // A bindless handle picked by a register: the last write of `reg` before instruction `i` is an unguarded LDC.32
 // c[2][Ra + base] (the driver's texture table, 8 bytes an entry, from 0x20), Ra is the unguarded SHL Ra, Rs, 3 of
-// the same block (so Ra >> 3 is the table index) and nothing rewrites Ra between the LDC and instruction `i`.
+// the same block (so Ra >> 3 is the table index).
 // SSHD's particle and effect shaders: Rs is a flat varying, 79 TEX.B in 72 shaders. On success *base is the offset
-// of entry 0 and *addr the register Ra.
+// of entry 0 and *addr the register that still holds Ra's value at instruction `i`: Ra, or INDEX_COPY(reg) where Ra is
+// rewritten in between (one shader: SHL R7, R7, 3, two LDCs, and its first TEX.B writes its colour over R7).
+#define INDEX_COPY(reg) (128 + (reg))  // (a register no shader has: SSHD's use fewer than 64; checked below)
 static bool track_bindless_indexed(Ctx *c, size_t i, int reg, uint32_t *base, int *addr) {
     const uint64_t *code = (const uint64_t *)c->code;
     size_t kl = 0;
@@ -637,15 +601,35 @@ static bool track_bindless_indexed(Ctx *c, size_t i, int reg, uint32_t *base, in
         kl = k;
     }
     if (!kl) return false;
+    bool kept = true;
     for (size_t k = kl + 1; k < i; k++)
-        if (k % 4 && writes_reg(code[k], *addr)) return false;
+        if (k % 4 && writes_reg(code[k], *addr)) kept = false;
+    if (!kept && (reg >= 64 || c->reg_used[INDEX_COPY(reg)] == 1)) return false;
+    const int ra = *addr;
+    if (!kept) *addr = INDEX_COPY(reg);
     for (size_t k = kl; k > 1;) {
         if (c->labels && c->labels[k]) return false;
         if (--k % 4 == 0) continue;
         uint64_t w = code[k];
-        if (!writes_reg(w, *addr)) continue;
+        if (!writes_reg(w, ra)) continue;
         // (SHL Ra, Rs, 3 and nothing else: no guard, no wrap or carry flags)
-        return w == (0x3848000000370000ull | (uint64_t)*addr | (bits(w, 8, 8) << 8));
+        return w == (0x3848000000370000ull | (uint64_t)ra | (bits(w, 8, 8) << 8));
+    }
+    return false;
+}
+
+// Instruction `i`, an LDC, reads a handle a later TEX.B of its block samples after the LDC's address register is gone:
+// the address is copied aside here, before the LDC writes anything.
+static bool index_copy_wanted(Ctx *c, size_t i, int reg) {
+    const uint64_t *code = (const uint64_t *)c->code;
+    if (!c->glsl || c->stage != STAGE_FRAGMENT || reg >= 64) return false;
+    for (size_t k = i + 1; k < c->ninsts && !(c->labels && c->labels[k]); k++) {
+        if (k % 4 == 0) continue;
+        uint32_t base;
+        int addr;
+        if ((code[k] & 0xffb8000000000000ull) == 0xdeb8000000000000ull && (int)bits(code[k], 20, 8) == reg)
+            if (track_bindless_indexed(c, k, reg, &base, &addr) && addr == INDEX_COPY(reg)) return true;
+        if (writes_reg(code[k], reg)) return false;
     }
     return false;
 }
@@ -968,7 +952,8 @@ static void emit_tex_indexed(Ctx *c, uint64_t w, uint32_t base, int ar) {
         slot[j] = tex_slot_bindless(c, 2, base + 8u * (uint32_t)j, TEXTYPE_2D, false, false);
         if (c->fail) return;
     }
-    c->reg_used[a] = c->reg_used[a + 1] = c->reg_used[ar] = 1;
+    c->reg_used[a] = c->reg_used[a + 1] = 1;
+    if (!c->reg_used[ar]) c->reg_used[ar] = 1;  // (2: an INDEX_COPY)
     c->uses_rscale = true;
     sp(&c->body, "    { vec2 buv = vec2(as_type<float>(r%d), as_type<float>(r%d)); vec2 bdx = dFdx(buv), bdy = dFdy(buv);\n", a, a + 1);
     sp(&c->body, "      vec4 bt = vec4(0.0f);\n      switch (r%d >> 3u) {\n", ar);
@@ -1245,6 +1230,10 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int n = sz == 5 ? 2 : 1;
         char rb[16];
         const char *dyn = a == RZ ? NULL : reg(c, a, rb);
+        if (dyn && n == 1 && index_copy_wanted(c, c->cur_pc / 8, d)) {
+            c->reg_used[INDEX_COPY(d)] = 2;
+            sp(&c->body, "    r%d = %s;\n", INDEX_COPY(d), dyn);
+        }
         // LDC.64 R4, c[i][R4 + x]: the address register is also a destination. Read it once before the writes, or
         // the second word comes from c[i][<first word> + x + 4] (fix from letsgo-recomp)
         bool overlap = dyn && n > 1 && a >= d && a < d + n;
@@ -2390,11 +2379,6 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
            65);
         info->uses_rscale = true;
     }
-    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
-    if (tint) {
-        sp(&s, "layout(std140, set = %d, binding = 19) uniform Tint { vec4 ltint[4]; };\n", set);
-        info->uses_tint = true;
-    }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
         sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
@@ -2487,10 +2471,6 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                 r++;
             }
         }
-        if (tint)
-            sp(&s, "  if (ltint[0].w > 0.0f) { vec3 g = c0.rgb; float l = dot(g, vec3(0.299f, 0.587f, 0.114f));\n"
-                   "    c0.rgb = mix(g, ltint[0].rgb * pow(l, ltint[1].w) + ltint[1].rgb * l, ltint[0].w); }\n");
-        if (tint) emit_recolour(&s, "c0", "vec3", "vec4");
         {  // DIAG(linkle3): force solid magenta on FS hashes listed in LARECOMP_DIAG_MAGENTA_FSHASH (hmix of code+0x30)
             static const char *want;
             if (!want) want = getenv("LARECOMP_DIAG_MAGENTA_FSHASH");
@@ -2641,6 +2621,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     c->branchy = any_branch;
     c->labels = label;
     c->code = code;
+    c->ninsts = end;
     for (size_t i = 0; i < end && !c->fail; i++) {
         if (i % 4 == 0) continue;
         uint32_t pc = (uint32_t)(i * 8);
@@ -2745,14 +2726,6 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         sp(&args, ", constant float4 *rscale [[buffer(18)]]");
         info->uses_rscale = true;
     }
-    // Runtime highlight (e.g. golden unchecked pots): fragment shaders writing a float color target 0 get a
-    // per-draw tint, float4 [0] = colour.rgb + strength, [1] = added glow.rgb (strength 0 = untouched; < 0: the
-    // recolour, emit_recolour). Nothing sets one now (renderer.m / exec.c pass zeros).
-    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
-    if (tint) {
-        sp(&args, ", constant float4 *ltint [[buffer(19)]]");
-        info->uses_tint = true;
-    }
     // Metal has 16 sampler slots a stage (textures: 31). Up to 16 textures, texture i samples with sampler i. With more
     // (issue #215: a cave floor's fragment shader with 17), the samplers come as one array of the 16 slots and a table
     // (buffer SMAP_BUFFER_INDEX) names each texture's slot: the renderer puts each distinct sampler state the draw uses
@@ -2826,10 +2799,6 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
                 r++;
             }
         }
-        if (tint)
-            sp(&s, "  if (ltint[0].w > 0.0f) { float3 g = o.c0.rgb; float l = dot(g, float3(0.299f, 0.587f, 0.114f));\n"
-                   "    o.c0.rgb = mix(g, ltint[0].rgb * pow(l, ltint[1].w) + ltint[1].rgb * l, ltint[0].w); }\n");
-        if (tint) emit_recolour(&s, "o.c0", "float3", "float4");
         if (c->omap_depth) {
             if (c->reg_used[r + 1]) sp(&s, "  o.depth = as_type<float>(r%d);\n", r + 1);
             else sp(&s, "  o.depth = in.pos.z;\n");

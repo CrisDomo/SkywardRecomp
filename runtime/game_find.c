@@ -16,7 +16,7 @@
 #define FTELL64 ftello
 #endif
 
-// Skyward Sword HD (tools/extract.py: GAME_TITLE_ID / UPDATE_TITLE_ID).
+// Skyward Sword HD (builder/crates/extractor: GAME_TITLE_ID / UPDATE_TITLE_ID).
 #define TITLE_BASE   0x01002DA013484000ull
 #define TITLE_UPDATE 0x01002DA013484800ull
 #define MAX_DEPTH 4
@@ -77,7 +77,7 @@ static int hex_run(const char *s, size_t n) {
 
 // A .nup: a superblock ("NUP" and its major version, sizes, package count) and a table of contents that starts with one 0x40-byte
 // record per package (title id, ExeFS / RomFS directories, version, kind, flags). Only those are read here, a few hundred bytes
-// of a multi-GB file; tools/extract.py checks the table's SHA-256 and every file's when it opens the package.
+// of a multi-GB file; the extractor checks the table's SHA-256 and every file's when it opens the package.
 // has_update (may be NULL): set when the file holds an update package for the game besides the base.
 #define NUP_KIND_BASE 0
 #define NUP_KIND_UPDATE 1
@@ -151,7 +151,7 @@ int game_nsp_classify(const char *path, char *why, size_t why_size) {
         FILE *f = fopen(path, "rb");
         if (!f) { snprintf(why, why_size, "can't be opened (permissions, or the file is in use)"); return GAME_NSP_BAD; }
         unsigned char h[4];
-        // "HEAD" sits at 0x100 in the usual image, or at 0x1100 behind a 0x1000-byte key area (tools/extract.py takes both)
+        // "HEAD" sits at 0x100 in the usual image, or at 0x1100 behind a 0x1000-byte key area (the extractor takes both)
         int ok = 0;
         for (int i = 0; i < 2 && !ok; i++)
             ok = FSEEK64(f, i ? 0x1100 : 0x100, SEEK_SET) == 0 && fread(h, 1, 4, f) == 4 && !memcmp(h, "HEAD", 4);
@@ -261,6 +261,16 @@ static void note_unusable(GameFind *g, const char *p) {
                                    : "a single .nca: not the whole package");
 }
 
+// A romfs folder: the game's own region_common folder, or — when the unpacker never created that folder (issues #94, #73) —
+// the game's sound bank at its fixed spot in the romfs root (2 GB, nothing else is called that).
+int game_is_romfs_dir(const char *dir) {
+    char p[GAME_FIND_PATH];
+    snprintf(p, sizeof p, "%s/region_common", dir);
+    if (is_dir(p)) return 1;
+    snprintf(p, sizeof p, "%s/Sound/WZSound.brsar", dir);
+    return is_file(p);
+}
+
 static void walk(Walk *w, const char *dir, int depth) {
     GameFind *g = w->g;
     if (depth > MAX_DEPTH) return;
@@ -274,8 +284,7 @@ static void walk(Walk *w, const char *dir, int depth) {
         if (w->nexefs < 16) snprintf(w->exefs[w->nexefs++], GAME_FIND_PATH, "%s", dir);
         is_game_dir = 1;
     }
-    snprintf(p, sizeof p, "%s/region_common", dir);
-    if (is_dir(p)) {
+    if (game_is_romfs_dir(dir)) {
         if (w->nromfs < 16) snprintf(w->romfs[w->nromfs++], GAME_FIND_PATH, "%s", dir);
         is_game_dir = 1;
     }
@@ -466,7 +475,7 @@ void game_find_describe(const GameFind *g, char *out, size_t n) {
         put(out, n, &len, "Using the extracted game files in %s%s.\n", g->exefs,
             g->from_parent ? " (the folder you picked had no romfs, so the folder above it was searched too)" : "");
     } else if (g->exefs[0] && !g->nsp[0]) {
-        put(out, n, &len, "Found an exefs folder (%s) but no romfs folder (the one with region_common) to go with it.\n", g->exefs, "");
+        put(out, n, &len, "Found an exefs folder (%s) but no romfs folder next to it (a romfs folder holds region_common, or Sound/WZSound.brsar when it was extracted without that folder).\n", g->exefs, "");
     } else if (g->nsp[0]) {
         put(out, n, &len, "Using the package %s (%s).\n", g->nsp, g->nsp_why);
         if (g->update[0] && !strcmp(g->update, g->nsp)) put(out, n, &len, "It also holds the update (version 1.0.1), applied over the base game.\n", "", "");

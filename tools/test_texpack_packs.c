@@ -1,5 +1,5 @@
 // Unit test for the texture-pack filename builder, DDS/PNG readers and the pack-size plan (no game data).
-// The pack-size and PNG-dimension subcommands are driven by tools/test_texpack_packs.py.
+// The pack-size and PNG-dimension subcommands are driven by builder/crates/repotests/tests/mods_tests.rs.
 #include "runtime/nvn/texpack_packs.h"
 #include <stdio.h>
 #include <stdlib.h>

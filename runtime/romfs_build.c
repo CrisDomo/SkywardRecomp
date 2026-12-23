@@ -104,6 +104,7 @@ static uint32_t name_hash(uint32_t parent, const char *name) {
     for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = ((h >> 5) | (h << 27)) ^ *p;
     return h;
 }
+uint32_t romfs_name_hash(uint32_t parent, const char *name) { return name_hash(parent, name); }
 static uint32_t bucket_count(uint32_t n) {
     if (n < 3) return 3;
     if (n < 19) return n | 1;

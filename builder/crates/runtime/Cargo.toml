@@ -1,0 +1,20 @@
+[package]
+name = "skyward-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime pieces of the app written in Rust, linked into it as a static library (C ABI, runtime/*.h)"
+
+[lib]
+name = "skyward_runtime"
+crate-type = ["staticlib", "rlib"]
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# the mod browser's HTTPS client; the platform's own certificate store, as the C transports used (a proxy or virus
+# scanner that installs its own root keeps working)
+md-5 = "0.10"
+# (ring, not rustls' default aws-lc-rs: that one can pick the system's libcrypto, which the app's link does not have)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }

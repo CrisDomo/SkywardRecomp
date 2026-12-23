@@ -719,8 +719,7 @@ static void dump_hash_name(const char *name, uint64_t guest_hash, NvnTexture *t)
     }
 }
 // The global switch (texpack, LARECOMP_TEXPACK=0/1) and the PNG size cap the player chose (texpack_max, Full = 0).
-// Read at use time, so an env override needs no settings write; the pack scan is once per process, so a change takes
-// effect at the next launch.
+// Read at use time, so an env override needs no settings write; a change applies at once (pack_generation).
 static bool texpack_gate_on(void) {
     const char *e = getenv("LARECOMP_TEXPACK");
     if (e && *e) return atoi(e) != 0;
@@ -730,6 +729,38 @@ static uint32_t texpack_pack_cap(void) {
     const char *e = getenv("LARECOMP_TEXPACK_MAX");
     int n = e && *e ? atoi(e) : g_settings.texpack_max;
     return n == 1024 || n == 2048 ? (uint32_t)n : 0;  // out of range: full
+}
+
+// What a texture's replacement depends on: the switch, the size cap and the packs on disk. When one changes (the
+// Textures page, an install, Rescan) every texture is checked again as it is next drawn - spread over 8 frames by
+// upload_texture's own schedule - so packs come and go without a restart. Once per frame.
+static uint32_t pack_generation(void) {
+    static uint64_t at = UINT64_MAX;
+    static uint32_t gen, cap;
+    static int on = -1;
+    static unsigned packs;
+    uint64_t frame = vk_frame_counter();
+    if (frame == at) return gen;
+    at = frame;
+    // LARECOMP_TEXPACK_FLIP=<frame>[,<frame>...] (test): the switch flips at those frames, as the Textures page would
+    static const char *flip;
+    static bool flip_init;
+    if (!flip_init) flip_init = true, flip = getenv("LARECOMP_TEXPACK_FLIP");
+    if (flip && *flip && frame >= (uint64_t)strtoull(flip, NULL, 10)) {
+        g_settings.texpack = !g_settings.texpack;
+        flip = strchr(flip, ',');
+        if (flip) flip++;
+    }
+    int on_now = texpack_gate_on();
+    uint32_t cap_now = texpack_pack_cap();
+    unsigned packs_now = texpack_packs_generation();
+    if (on >= 0 && (on_now != on || cap_now != cap || packs_now != packs)) {
+        gen++;
+        LOG("[texpack] %s: textures are checked again (no restart)\n",
+            on_now != on ? (on_now ? "packs on" : "packs off") : cap_now != cap ? "size cap changed" : "packs rescanned");
+    }
+    on = on_now, cap = cap_now, packs = packs_now;
+    return gen;
 }
 
 // The full mip chain of a size (level 0 down to 1x1).
@@ -797,9 +828,14 @@ static bool pack_use_png(NvnTexture *t, TexBackend *b, const char *path, const c
 static bool pack_select(NvnTexture *t, TexBackend *b, uint64_t guest_hash) {
     bool dump = dump_hash_enabled();
     if (b->pack_checked && b->pack_data_hash == guest_hash) return b->pack != NULL || b->pack_png != NULL;
-    if (!(texpack_packs_enabled() && texpack_gate_on()) && !dump) { b->pack_checked = true; b->pack_data_hash = guest_hash; return false; }
     if (b->pack) { texpack_packs_dds_free((TexPackDds *)b->pack); free(b->pack); b->pack = NULL; }
     if (b->pack_png) { texpack_packs_png_free((TexPackPng *)b->pack_png); free(b->pack_png); b->pack_png = NULL; }
+    if (!(texpack_packs_enabled() && texpack_gate_on()) && !dump) {  // (switched off live: back to the game's own image)
+        restore_guest_image(t, b);
+        b->pack_checked = true;
+        b->pack_data_hash = guest_hash;
+        return false;
+    }
     b->pack_checked = true;
     b->pack_data_hash = guest_hash;
     VkFmt mf = fmt_of(t->format);
@@ -993,6 +1029,8 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     bool identified_now = !b->tp;  // (button prompts: re-uploaded when their look changes)
     if (identified_now) b->tp = texpatch_marker(t);
     bool restyle = b->tp > 0 && b->uploaded && b->tp_gen != texpatch_generation();
+    const uint32_t pgen = pack_generation();
+    const bool repack = b->uploaded && b->pack_gen != pgen;  // (packs switched / rescanned: chosen again, uploaded again)
     // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU
     // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
     // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
@@ -1004,14 +1042,14 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
         int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
         if (ch >= 0) {
             b->wgen = now;
-            if (!ch && b->uploaded && !restyle) {
+            if (!ch && b->uploaded && !restyle && !repack) {
                 if (!periodic) { prof_tex_watch_skips++; return; }
                 if (b->dynamic) full_hash_budget -= total;  // (the others took theirs above)
             }
         }
     }
     bool fast = tex_fast_hash();  // (runtime/nvn/tex_hash.h; LARECOMP_TEX_FASTHASH=0: the previous hashes)
-    if (!full && !restyle) {
+    if (!full && !restyle && !repack) {
         prof_tex_samples++;
         uint64_t sh = fast ? tex_hash_sample(mem, total) : fnv_sample(mem, total);
         if (sh == b->sample_hash) return;
@@ -1020,12 +1058,14 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     extern void slow_note_full_hash(void), slow_note_upload(uint64_t bytes);  // (slowframe.h)
     slow_note_full_hash();
     uint64_t h = fast ? tex_hash_full(mem, total) : hash_full(mem, total);
+    if (repack) b->pack_checked = false;
     pack_select(t, b, h);
+    b->pack_gen = pgen;
     b->full_frame = frame;
     // (the sample is only compared while the texture isn't dynamic, and a dynamic one stays so: none for those)
     if (!fast) b->sample_hash = fnv_sample(mem, total);
     else if (!b->dynamic && !(b->uploaded && h != b->data_hash)) b->sample_hash = tex_hash_sample(mem, total);
-    if (b->uploaded && h == b->data_hash && !restyle) return;
+    if (b->uploaded && h == b->data_hash && !restyle && !repack) return;
     if (b->uploaded && h != b->data_hash) b->dynamic = true;
     // new contents (the game reused the memory for another image, or the data arrived after the first check): which
     // known texture it is, if any, is decided again before this upload patches it

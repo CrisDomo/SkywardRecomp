@@ -21,10 +21,34 @@ static void elf_header(unsigned char h[20], int cls, int data, int type, int mac
 }
 
 int main() {
-    // Only Linux x86-64 has the file.
+    // The vendors' files: AMD's FSR on Windows, NVIDIA's DLSS on Windows and Linux (x86-64 only), pinned.
+    {
+        struct { int engine, platform, n; const char *host; } want[] = {
+            {VENDOR_FSR, UP_WIN_X64, 3, "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/"},
+            {VENDOR_DLSS, UP_WIN_X64, 3, "https://raw.githubusercontent.com/NVIDIA/DLSS/"},
+            {VENDOR_DLSS, UP_LINUX_X64, 3, "https://raw.githubusercontent.com/NVIDIA/DLSS/"},
+        };
+        for (const auto &w : want) {
+            int n = 0;
+            const VendorFile *f = vendor_files(w.engine, w.platform, &n);
+            CHECK(n == w.n, "engine %d platform %d: %d files", w.engine, w.platform, n);
+            for (int i = 0; i < n; i++) {
+                CHECK(!strncmp(f[i].url, w.host, strlen(w.host)), "not from the vendor: %s", f[i].url);
+                CHECK(strlen(f[i].sha256) == 64 && f[i].size > 0, "no pin: %s", f[i].name);
+                CHECK(!strpbrk(f[i].name, "/\\"), "a name that leaves the folder: %s", f[i].name);
+            }
+        }
+        int none = -1;
+        CHECK(!vendor_files(VENDOR_FSR, UP_LINUX_X64, &none) && !none, "linux FSR is the native library");
+        CHECK(!vendor_files(VENDOR_DLSS, UP_WIN_ARM64, &none) && !none, "no DLSS for windows arm64");
+        CHECK(!vendor_files(VENDOR_DLSS, UP_MAC_ARM64, &none) && !none, "no DLSS on macOS");
+        CHECK(!strcmp(vendor_dir(VENDOR_FSR), "fsr") && !*vendor_dir(VENDOR_DLSS), "where the loaders look");
+    }
+
+    // Only Linux x86-64 has the native library.
     CHECK(fsr_install_platform_ok(UP_LINUX_X64), "linux x64 installs");
     CHECK(!fsr_install_platform_ok(UP_LINUX_ARM64), "linux arm64 has no AMD build");
-    CHECK(!fsr_install_platform_ok(UP_WIN_X64), "windows ships the DLLs itself");
+    CHECK(!fsr_install_platform_ok(UP_WIN_X64), "windows takes AMD's own DLLs, not the native library");
     CHECK(!fsr_install_platform_ok(UP_MAC_ARM64), "macOS has MetalFX");
     CHECK(!fsr_install_platform_ok(UP_UNKNOWN), "unknown platform");
 

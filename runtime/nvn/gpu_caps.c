@@ -23,7 +23,7 @@
 #define METALFX_TEMPORAL_WHY GPU_WHY_OTHER_OS
 #endif
 
-// The keys mirror the names settings.c saves (tools/test_settings_keys.py freezes them), so the kept-value log names the
+// The keys mirror the names settings.c saves (builder/crates/repotests/tests/source_rules.rs freezes them), so the kept-value log names the
 // same value the ini holds.
 static GpuCapsRow g_rows[] = {
     { GPU_ENGINE_BILINEAR, "bilinear", "Bilinear", GPU_PATH_NONE, false, false, true, GPU_WHY_OK },

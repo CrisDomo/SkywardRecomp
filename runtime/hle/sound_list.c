@@ -1,4 +1,4 @@
-// SS HD's actor sound list walks (issues #56, #62, #69): tools/patches.py SOUND_LIST_WALK_1..5.
+// SS HD's actor sound list walks (issues #56, #62, #69): builder/crates/sem/src/patches.rs SOUND_LIST_WALK_1..5.
 //
 // Every actor keeps a list of its sound infos (the SS decomp's dAcBase_c::mSoundList, a TList<SoundInfo>): the
 // sentinel is owner+0xd8, its tail owner+0xf8, head owner+0x100, count owner+0x108; a node (SoundInfo) holds its actor
@@ -90,7 +90,7 @@ uint64_t rt_sound_list_next(uint64_t cur, uint64_t end) {
     return end;
 }
 
-// The NPC's SoundInfo::initSource (tools/patches.py NPC_SOUND_INFO_APPEND_SITE), just before it appends its node to the
+// The NPC's SoundInfo::initSource (builder/crates/sem/src/patches.rs NPC_SOUND_INFO_APPEND_SITE), just before it appends its node to the
 // list of the node's actor. A node is appended once, when its source is made: one that is already linked here is the
 // double link the walks above repair, and this names who did it (the NPC, the actor whose list it goes into, where it
 // is linked now, and initSource's caller). It only reports: it changes nothing the game does.

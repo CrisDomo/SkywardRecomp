@@ -31,8 +31,7 @@ else
 fi
 
 # NVIDIA DLSS / DLAA and Frame Generation (x86-64 only: NVIDIA ships no aarch64 build): the pinned SDK, sha256-checked
-# (tools/fetch_ngx.sh); its runtimes go next to the exe, where dlss.c looks, with NVIDIA's license (redistribution
-# allowed by the owner's agreement)
+# (tools/fetch_ngx.sh), builds the engine in; its runtime libraries are NOT shipped: the player downloads them.
 NGX=
 if [ "$ARCH" = x86_64 ]; then
     tools/fetch_ngx.sh build/ngx-sdk-linux linux
@@ -50,28 +49,23 @@ rm -rf "$APPDIR" && mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
 cp "$B/skywardrecomp" "$APPDIR/usr/bin/"
 llvm-strip --strip-debug "$APPDIR/usr/bin/skywardrecomp"  # (symbols stay: crash backtraces name functions)
 cp docs/icon/icon_1024.png "$APPDIR/usr/bin/icon.png"
-cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf "$APPDIR/usr/bin/"  # (start screen font, OFL)
-cp third_party/fonts/Baloo2/OFL.txt "$APPDIR/usr/bin/Baloo2-OFL.txt"
+cp third_party/fonts/Baloo2/OFL.txt "$APPDIR/usr/bin/Baloo2-OFL.txt"  # (start screen font, inside the exe: runtime/ui/assets/fonts_data.h)
 cp third_party/fonts/BIZUDPGothic/BIZUDPGothic-Regular.ttf "$APPDIR/usr/bin/"  # (game text font on Linux, OFL)
 cp third_party/fonts/BIZUDPGothic/OFL.txt "$APPDIR/usr/bin/BIZUDPGothic-OFL.txt"
 cp third_party/fonts/DejaVu/DejaVuSans.ttf third_party/fonts/DejaVu/DejaVuSans-Bold.ttf "$APPDIR/usr/bin/"  # (last-resort fonts, free license)
 cp third_party/fonts/DejaVu/LICENSE "$APPDIR/usr/bin/DejaVu-LICENSE.txt"
-cp third_party/fonts/MaterialDesignIcons/materialdesignicons-subset.ttf "$APPDIR/usr/bin/MaterialDesignIcons-subset.ttf"  # (launcher icons, Apache-2.0)
-cp third_party/fonts/MaterialDesignIcons/LICENSE "$APPDIR/usr/bin/MaterialDesignIcons-LICENSE.txt"
+cp third_party/fonts/MaterialDesignIcons/LICENSE "$APPDIR/usr/bin/MaterialDesignIcons-LICENSE.txt"  # (launcher icons, inside the exe)
 cp runtime/renhdrum/LICENSE-MIT "$APPDIR/usr/bin/RenHDrum-LICENSE.txt"  # (RenHDrum is inside the exe: runtime/hd_rumble_embed.c)
 cp README.md LICENSE "$APPDIR/usr/bin/"  # (licenses and source links of the bundled components: README "License")
 cp -R third_party/reshade_defaults "$APPDIR/usr/bin/reshade-defaults"  # (starter ReShade set, MIT; runtime/reshade_import.h reshade_import_seed)
-if [ -n "$NGX" ]; then
-    cp "$NGX"/libnvidia-ngx-dlss.so.* "$NGX"/libnvidia-ngx-dlssg.so.* "$APPDIR/usr/bin/"
-    cp "$NGX/LICENSE.txt" "$APPDIR/usr/bin/NVIDIA-DLSS-LICENSE.txt"
-fi
 [ -d "$L/helper/skywardextract" ] || { echo "no .nsp extractor helper: tools/linux/rando_helper.sh $ARCH first"; exit 1; }
 cp -R "$L/helper/skywardextract" "$APPDIR/usr/bin/"
 [ -d "$L/helper/skywardgen" ] || { echo "no game code generator helper: tools/linux/rando_helper.sh $ARCH first"; exit 1; }
 cp -R "$L/helper/skywardgen" build/zig "$APPDIR/usr/bin/"
 mkdir "$APPDIR/usr/bin/gamelib-src"
-cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
+cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h runtime/codemods.h runtime/simd_ffi.c runtime/simd_ffi.h runtime/excl_ffi.c runtime/excl_ffi.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
    "$APPDIR/usr/bin/gamelib-src/"
+[ -f "$P/dav1d-COPYING" ] && cp "$P/dav1d-COPYING" "$APPDIR/usr/bin/dav1d-COPYING"  # (BSD-2-Clause: the AV1 decoder)
 cp tools/linux/AppRun "$APPDIR/" && chmod +x "$APPDIR/AppRun"
 cp tools/linux/skywardrecomp.desktop "$APPDIR/"
 # RecompLauncher reads /recomplauncher.json from the AppImage: the Linux game code library

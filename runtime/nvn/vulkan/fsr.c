@@ -1,5 +1,5 @@
 // SKY-26: the optional AMD FSR 3.1 / 4 engine on the shared temporal chain. Only AMD's MIT-licensed API headers
-// are compiled in; the signed DLLs (tools/fetch_fsr.sh, shipped next to the exe) are loaded at run time. No AMD DLL
+// are compiled in; the signed DLLs (the player downloads them, next to the exe or in the data folder's fsr/) are loaded at run time. No AMD DLL
 // -> fsr_why() says why, the menu hides the row and the old upscalers run unchanged.
 #include "fsr.h"
 
@@ -211,12 +211,10 @@ static void probe(void)
         snprintf(dirs[ndir++], sizeof dirs[0], "%s", exe);
     }
 #endif
-#ifdef __linux__
-    {   // the native FSR 4 the start screen installs (runtime/ui/fsr_install.mm): <data folder>/fsr/
+    {   // the player's download folder: <data folder>/fsr/ (Linux native FSR 4 from the start screen, or AMD's DLLs)
         const char *root = rt_data_root();
         if (root && *root) snprintf(dirs[ndir++], sizeof dirs[0], "%s/fsr", root);
     }
-#endif
     const char *loader_name =
 #ifdef _WIN32
         "amd_fidelityfx_loader_vk.dll";

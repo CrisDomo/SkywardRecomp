@@ -20,6 +20,7 @@ extern "C" {
 #include "../settings.h"
 #include "mods/mods_install.h"
 #include "mods/mods_manager.h"
+#include "../nvn/texpack_packs.h"  // texpack_packs_rescan: packs come and go without a restart (nvn/vulkan/textures.c)
 }
 
 extern "C" const char *support_texpack_url(void);  // support.mm: the pack's download page
@@ -31,7 +32,6 @@ extern "C" bool input_kbm_last(void);              // runtime/hle/input.c: the k
 // while it stays open.
 static ModsInstalledList g_textures;
 static bool g_pending;  // an action changed the list: reload before the next frame is drawn
-static bool g_restart_note;  // a switch or the cap changed: one note, never one per row
 static char g_error[160];  // the last action's plain reason ("" = none)
 
 static void textures_refresh(bool force) {
@@ -199,7 +199,7 @@ extern "C" void textures_draw(float scale) {
         if (snap.jobs[i].finished) finished |= 1u << snap.jobs[i].slot;
         else running = true;
     }
-    if (finished & ~g_jobs_finished) g_pending = true;
+    if (finished & ~g_jobs_finished) g_pending = true, texpack_packs_rescan();  // (a new pack: in use at once)
     g_jobs_finished = finished;
 
     textures_refresh(g_pending);
@@ -233,7 +233,7 @@ extern "C" void textures_draw(float scale) {
     for (int i = 0; i < snap.jobs_n; i++) {
         const ModsJobUi &j = snap.jobs[i];
         if (!j.finished) continue;
-        if (j.ok) ImGui::TextColored(PAL_OK_V4, "Installed: %s - restart the game to use it.", j.title);
+        if (j.ok) ImGui::TextColored(PAL_OK_V4, "Installed: %s - in use now.", j.title);
         else ImGui::TextColored(PAL_ERR_V4, "Install failed: %s - %s", j.title, job_reason(j));
         ImGui::SameLine();
         if (ImGui::SmallButton((std::string("Dismiss##tex") + std::to_string(j.slot)).c_str()))
@@ -257,10 +257,9 @@ extern "C" void textures_draw(float scale) {
     if (switch_btn("tr", g_settings.texpack, scale)) {
         g_settings.texpack = !g_settings.texpack;
         settings_save();
-        g_restart_note = true;
     }
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("Off uses the game's own textures. Changes apply on restart.");
+    ImGui::TextDisabled("Off uses the game's own textures. Applies at once.");
     ImGui::PopTextWrapPos();
 
     static const char *const cap_names[] = {"Full (4K)", "2K", "1K"};
@@ -281,7 +280,6 @@ extern "C" void textures_draw(float scale) {
             cap = (cap + 2) % 3;
             g_settings.texpack_max = cap_values[cap];
             settings_save();
-            g_restart_note = true;
         }
         ImGui::SameLine();
         float ax = ImGui::GetCursorPosX();
@@ -294,11 +292,10 @@ extern "C" void textures_draw(float scale) {
             cap = (cap + 1) % 3;
             g_settings.texpack_max = cap_values[cap];
             settings_save();
-            g_restart_note = true;
         }
     }
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("Caps each pack image at upload. Lower sizes save VRAM. Takes effect when the game restarts.");
+    ImGui::TextDisabled("Caps each pack image at upload. Lower sizes save VRAM. Applies at once.");
     ImGui::PopTextWrapPos();
     card_end();
 
@@ -339,7 +336,8 @@ extern "C" void textures_draw(float scale) {
             char err[160];
             if (mods_install_set_enabled(root, m.name, !m.enabled, err, sizeof err)) {
                 m.enabled = !m.enabled;
-                g_error[0] = 0, g_pending = true, g_restart_note = true;
+                g_error[0] = 0, g_pending = true;
+                texpack_packs_rescan();  // (its files just moved in or out of textures/)
             } else snprintf(g_error, sizeof g_error, "%s", err);
         }
 
@@ -382,7 +380,7 @@ extern "C" void textures_draw(float scale) {
     }
     ImGui::EndChild(); // ##tex_left
 
-    // ===== RIGHT (~42%): add a pack, the featured pack, the restart note =====
+    // ===== RIGHT (~42%): add a pack, the featured pack =====
     ImGui::SameLine(0.0f, gap);
     ImGui::BeginChild("##tex_right", ImVec2(right_w, body_h), ImGuiChildFlags_None, ImGuiWindowFlags_None);
 
@@ -418,11 +416,6 @@ extern "C" void textures_draw(float scale) {
     ImGui::PopTextWrapPos();
     card_end();
 
-    if (g_restart_note) {
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(PAL_WARN_V4, "Restart the game to apply texture changes.");
-        ImGui::PopTextWrapPos();
-    }
 #ifdef __APPLE__
     ImGui::PushTextWrapPos(0);
     ImGui::TextColored(PAL_WARN_V4, "Texture packs need the Vulkan renderer and do not load with Metal yet.");
@@ -445,7 +438,8 @@ extern "C" void textures_draw(float scale) {
         if (ImGui::Button(rm_delete ? "Delete##rm_ok" : "Remove##rm_ok")) {
             char err[160];
             if (mods_install_remove(root, rm_name, rm_delete, err, sizeof err)) {
-                g_error[0] = 0, g_pending = true, g_restart_note = true;
+                g_error[0] = 0, g_pending = true;
+                texpack_packs_rescan();  // (its files left textures/)
             } else snprintf(g_error, sizeof g_error, "%s", err);
             ImGui::CloseCurrentPopup();
         }

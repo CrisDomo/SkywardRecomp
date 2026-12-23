@@ -1,4 +1,4 @@
-// present_slots.h: the presenter's N-present schedule. Built and run by tools/test_present_slots.py.
+// present_slots.h: the presenter's N-present schedule. Built and run by builder/crates/repotests/tests/ctests.rs.
 #include <stdio.h>
 #include <string.h>
 #include "nvn/vulkan/present_slots.h"

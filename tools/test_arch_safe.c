@@ -1,4 +1,4 @@
-// Runner for tools/test_arch_safe.py: one 7z/rar/zip extraction per call, prints OK or the refusal reason (no game
+// Runner for builder/crates/repotests/tests/archives_bridge.rs: one 7z/rar/zip extraction per call, prints OK or the refusal reason (no game
 // data). The archives are synthetic fixtures made for this test.
 #include "mods/arch_safe.h"
 #include "platform.h"

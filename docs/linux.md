@@ -10,7 +10,7 @@ package the release AppImages.
     ./SkywardRecomp-<version>-linux-x86_64.AppImage
 
 Needs: a distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch, ...), a Vulkan 1.3 driver
-(Mesa RADV / ANV / NVK / Turnip / Asahi Honeykrisp, or NVIDIA's), and on x86-64 a CPU with AVX2 (2013 or newer).
+(Mesa RADV / ANV / NVK / Turnip / Asahi Honeykrisp, or NVIDIA's), and on x86-64 a CPU with AVX2 (2013 or newer; a build with `GAME_ISA=v2` runs on AVX-only CPUs, Sandy Bridge / 2011 or newer).
 On Linux 6.7 or newer the renderer also gets page write tracking (userfaultfd + PAGEMAP_SCAN, as Windows' write watch):
 its vertex cache, and textures re-checked only where the game wrote. Older kernels run without it (the log says
 `[plat] no page write tracking: ...`); `LARECOMP_WRITE_TRACKING=0` turns it off.
@@ -60,7 +60,7 @@ data folder (`~/.local/share/skywardrecomp`) on a drive with a normal Linux file
 can refuse the executable permissions the compiled game code needs. The game code is compiled on first start with the compiler
 bundled in the AppImage, so no development packages are needed. To build from source on an immutable system, do it inside a
 `distrobox` / `toolbox` container with the Fedora equivalents of the packages below (`sudo dnf install clang lld make
-pkgconf-pkg-config python3 SDL3-devel ffmpeg-free-devel vulkan-loader-devel shaderc-devel ...`; SDL3 3.4+ is required: use
+pkgconf-pkg-config cargo SDL3-devel ffmpeg-free-devel vulkan-loader-devel shaderc-devel ...`; SDL3 3.4+ is required: use
 `tools/linux/build_deps.sh` if Fedora's is older). Not verified on a real Bazzite install by the maintainers: please report results.
 
 ## Building from source
@@ -69,16 +69,18 @@ Ubuntu / Debian packages (other distributions: the same libraries under their na
 3.4 from source first - `tools/linux/build_deps.sh` builds the pinned version the AppImage uses (into
 `build/linux/<arch>/deps`).
 
-    sudo apt install clang lld make pkg-config python3-venv libsdl3-dev libavformat-dev libavcodec-dev \
+    sudo apt install clang lld make pkg-config cargo libsdl3-dev libavformat-dev libavcodec-dev \
         libavutil-dev libswscale-dev libvulkan-dev libshaderc-dev libvulkan-memory-allocator-dev glslc vulkan-tools \
         libarchive-dev libcurl4-openssl-dev
+
+Rust (`cargo`, from the distribution or [rustup](https://rustup.rs)) builds the game code generator and the runtime
+pieces written in Rust (builder/crates/runtime, linked into the executable). No Python is needed.
 
 shaderc is linked the way its pkg-config file says (`libshaderc_shared` on Arch, Fedora, AOSC...); to choose
 yourself: `make SHADERC=-lshaderc_shared` (or `-lshaderc`).
 
 Then from the repo root:
 
-    python3 -m venv tools/venv && tools/venv/bin/pip install lz4 capstone unicorn cryptography zstandard
     make -j         # the start screen only (no game code yet): set up the game files there, or put extracted/ here
     make gen        # once: recompile the game from your own game files
     make -j         # -> build/skywardrecomp and the game code library build/skywardgame.so
@@ -93,9 +95,10 @@ keeps its own `generated-aarch64/` and `build/aarch64/`. Distributions that name
 `libshaderc_shared.so` need `SHADERC=-lshaderc_shared`.
 
 NVIDIA DLSS / DLAA (optional, RTX GPUs, x86-64): `tools/fetch_ngx.sh build/ngx-sdk-linux linux` downloads NVIDIA's
-DLSS SDK at its pinned release (not committed: NVIDIA's license), then `make LARECOMP_NGX_SDK=$PWD/build/ngx-sdk-linux`
-and put `build/ngx-sdk-linux/libnvidia-ngx-dlss.so.*` next to the executable (or point `LARECOMP_VK_DLSS_DIR` at it).
-NVIDIA's NGX takes only ASCII paths there. The x86_64 AppImage does all this itself (`tools/linux/package.sh`).
+DLSS SDK at its pinned release (not committed: NVIDIA's license); the build uses it with
+`LARECOMP_NGX_SDK=$PWD/build/ngx-sdk-linux`. The runtime libraries are **not shipped**: put
+`libnvidia-ngx-dlss.so.*` (and `libnvidia-ngx-dlssg.so.*` for Frame Generation) next to the executable or in the data
+folder, or point `LARECOMP_VK_DLSS_DIR` at them. NVIDIA's NGX takes only ASCII paths there.
 
 AMD FSR 4 (optional, x86-64): AMD ships it for Windows only, so the AppImage does not carry it. Under **Settings, Video,
 Upscaling** (start screen or in-game menu) the **AMD FSR 3.1 / 4** row says "AMD FidelityFX DLLs not found" and an **Install

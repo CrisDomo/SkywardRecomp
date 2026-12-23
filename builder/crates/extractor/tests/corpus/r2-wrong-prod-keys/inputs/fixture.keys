@@ -1,0 +1,5 @@
+# fixture prod.keys (synthetic patterns only)
+header_key=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  # superseded duplicate: last wins
+a line without an equals sign is ignored
+  HEADER_KEY	=	ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff   # trailing comment
+key_area_key_application_00 = 202122232425262728292a2b2c2d2e2f

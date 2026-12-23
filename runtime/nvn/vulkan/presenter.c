@@ -319,7 +319,9 @@ static PresentOutcome present_run(Presenter *p, uint64_t after, bool ui, int wan
         VK_CHECK(vkBeginCommandBuffer(s->cb, &bi));
         VkImage src = k == 0 || !made ? p->pic : made[k - 1];  // (no made frames: a measure duplicate of the picture)
         VkImageLayout src_layout = k == 0 ? p->pic_layout : VK_IMAGE_LAYOUT_GENERAL;
-        record_present(s->cb, p, image, src, &src_layout, made != NULL && k != 0, ui && k == 0,
+        // The UI goes on every present of the frame, generated ones included: with frame generation most presents are
+        // made frames, and composing it only on k == 0 made the overlay blink (or, at the maker's cadence, vanish).
+        record_present(s->cb, p, image, src, &src_layout, made != NULL && k != 0, ui,
                        shot && k == 0 ? shot_buf : VK_NULL_HANDLE, shot_off);
         if (k == 0) p->pic_layout = src_layout;
         VK_CHECK(vkEndCommandBuffer(s->cb));

@@ -28,6 +28,17 @@ int main(int argc, char **argv) {
         g_gpu_tier = GPU_TIER_HIGH;
         settings_apply_pending(UPSCALE_FSR);  // (a High card that runs FSR 4: Native AA at the display's size)
         assert(!g_settings.recommended_pending);
+#ifdef __APPLE__  // (Apple Silicon has presets of its own: MetalFX, always the game's own rate)
+        assert(g_settings.upscaler == UPSCALE_METALFX_AA && !g_settings.upscaler_auto && g_settings.antialias == AA_OFF);
+        assert(g_settings.fps_target == FPS_AUTO && g_settings.framegen == FRAMEGEN_OFF);
+        assert(g_settings.shadow_quality == SHADOW_HIGH && g_settings.ao_quality == AO_HIGH && g_settings.anisotropy == 16);
+        settings_apply_recommended(GPU_TIER_HIGH, -1);  // (no MetalFX Temporal here: Spatial and SMAA)
+        assert(g_settings.upscaler == UPSCALE_METALFX && g_settings.antialias == AA_SMAA);
+        settings_apply_recommended(GPU_TIER_MID, UPSCALE_METALFX_TEMPORAL);
+        assert(g_settings.upscaler == UPSCALE_METALFX_TEMPORAL && g_settings.antialias == AA_OFF);
+        settings_apply_pending(UPSCALE_METALFX_TEMPORAL);  // (nothing queued now: unchanged)
+        assert(g_settings.upscaler == UPSCALE_METALFX_TEMPORAL);
+#else
         assert(g_settings.upscaler == UPSCALE_FSR_AA && !g_settings.upscaler_auto && g_settings.antialias == AA_OFF);
         assert(g_settings.fps_target == FPS_120 && g_settings.framegen == FRAMEGEN_AUTO);
         assert(g_settings.shadow_quality == SHADOW_HIGH && g_settings.ao_quality == AO_HIGH && g_settings.anisotropy == 16);
@@ -42,6 +53,7 @@ int main(int argc, char **argv) {
         assert(g_settings.fps_target == FPS_AUTO && g_settings.framegen == FRAMEGEN_OFF);
         settings_apply_pending(UPSCALE_FSR);  // (nothing queued now: unchanged)
         assert(g_settings.upscaler == g_default_upscaler);
+#endif
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "temporal-default")) {  // "auto" is the best temporal engine on a High card, every start
@@ -70,7 +82,9 @@ int main(int argc, char **argv) {
         // "Reset this page" goes back to auto and, on a High card whose engine runs, to that engine
         g_gpu_tier = GPU_TIER_HIGH;
         gpu_caps_set_available(GPU_ENGINE_FSR, true, GPU_WHY_OK);
+        g_settings.hud_edges = true;  // (SKY-85: a Video page row)
         settings_reset_video();
+        assert(!g_settings.hud_edges);
         assert(g_settings.upscaler_auto && g_settings.upscaler == UPSCALE_FSR_AA);
         gpu_caps_set_available(GPU_ENGINE_FSR, false, GPU_WHY_NO_RUNTIME);
         settings_reset_video();
@@ -112,7 +126,7 @@ int main(int argc, char **argv) {
         printf("stored=%d\n", g_settings.upscaler);
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "removed-keys")) {  // lines of removed features (test_settings_keys.py REMOVED_KEYS)
+    if (argc == 2 && !strcmp(argv[1], "removed-keys")) {  // lines of removed features (builder/crates/repotests/tests/source_rules.rs REMOVED_KEYS)
         settings_load();
         assert(g_settings.show_fps && g_settings.zr_attack);  // (the lines before and after the removed ones still apply)
         settings_save();  // rewrite for the test to check: the removed keys are not written back
@@ -155,6 +169,13 @@ int main(int argc, char **argv) {
         settings_save();  // rewrite for the test to check
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "free-cam-mouse")) {  // the mouse camera exists only on top of the free camera
+        settings_load();
+        assert(g_settings.free_cam == (atoi(argv[2]) != 0));
+        assert(g_settings.mouse_camera == (atoi(argv[3]) != 0));  // (a file with a mouse camera and no free camera loads off)
+        settings_save();  // rewrite for the test to check
+        return 0;
+    }
     if (argc == 5 && !strcmp(argv[1], "mouse")) {  // keyboard+mouse: camera / combat toggles and clamped sensitivity
         settings_load();
         assert(g_settings.mouse_camera == (atoi(argv[2]) != 0));
@@ -179,7 +200,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "resets")) {  // the menu's "Reset this page": the page's rows only
         settings_load();
-        g_settings.volume = 0.5f, g_settings.reverb = false, g_settings.vsync = true, g_settings.anisotropy = 4;
+        const bool vsync = g_settings.vsync;  // (the default: on on macOS, off elsewhere)
+        g_settings.volume = 0.5f, g_settings.reverb = false, g_settings.vsync = !vsync, g_settings.anisotropy = 4;
+        g_settings.music_volume = 0.25f, g_settings.effects_volume = 1.5f, g_settings.battle_music = false;  // (#66, #67)
+        g_settings.audio_output = AUDIO_OUT_71;  // (SKY-84)
         g_settings.lod_bias = -1.0f, g_settings.res_mode = 3, g_settings.res_auto = false, g_settings.fullscreen = true;
         g_settings.mouse_sens = 2.0f, g_settings.mouse_combat = true, g_settings.rumble = false, g_settings.motion_sens = 200;
         g_settings.stick_center[0] = 123, g_settings.motion_bias[1] = 0.5f;
@@ -188,12 +212,14 @@ int main(int argc, char **argv) {
         settings_reset_cheats();
         assert(!g_settings.cheat_hearts && !g_settings.cheat_stamina && !g_settings.cheat_invincible);
         assert(g_settings.cheat_move_speed == 1.0f && g_settings.cheat_run_speed == 1.0f && g_settings.cheat_game_speed == 1.0f);
-        assert(g_settings.volume == 0.5f && g_settings.vsync && g_settings.mouse_sens == 2.0f);  // (cheats left the other pages alone)
+        assert(g_settings.volume == 0.5f && g_settings.vsync != vsync && g_settings.mouse_sens == 2.0f);  // (cheats left the other pages alone)
         settings_reset_audio();
-        assert(g_settings.volume == 1.0f && g_settings.reverb && g_settings.movie_audio);
-        assert(g_settings.vsync && g_settings.anisotropy == 4);  // (audio left the video rows alone)
+        assert(g_settings.volume == 1.0f && g_settings.reverb && g_settings.movie_audio && !g_settings.movie_av1);
+        assert(g_settings.music_volume == 1.0f && g_settings.effects_volume == 1.0f && g_settings.battle_music);
+        assert(g_settings.audio_output == AUDIO_OUT_STEREO);
+        assert(g_settings.vsync != vsync && g_settings.anisotropy == 4);  // (audio left the video rows alone)
         settings_reset_video();
-        assert(!g_settings.vsync && g_settings.anisotropy == 16 && g_settings.lod_bias == 0.0f);
+        assert(g_settings.vsync == vsync && g_settings.anisotropy == 16 && g_settings.lod_bias == 0.0f);
         assert(g_settings.res_auto && g_settings.upscaler_auto);
         assert(g_settings.fullscreen);  // (the window's own state stays)
         assert(g_settings.mouse_combat && g_settings.mouse_sens == 2.0f);  // (video left the controls alone)
@@ -211,6 +237,33 @@ int main(int argc, char **argv) {
         settings_save();
         return 0;
     }
+    if (argc == 5 && !strcmp(argv[1], "audio-mix")) {  // #66 / #67: music and effects levels clamp to 0..2, the switch round-trips
+        settings_load();
+        assert(fabsf(g_settings.music_volume - (float)atof(argv[2])) < 0.005f);
+        assert(fabsf(g_settings.effects_volume - (float)atof(argv[3])) < 0.005f);
+        assert(g_settings.battle_music == (atoi(argv[4]) != 0));
+        settings_save();
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "bridge")) {  // SKY-93: the localhost bridge, off by default; a bad port reads as the default
+        settings_load();
+        assert(g_settings.bridge == (atoi(argv[2]) != 0));
+        assert(g_settings.bridge_port == atoi(argv[3]));
+        settings_save();
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "hud-edges")) {  // SKY-85: HUD at the screen edges, default off, round-trips
+        settings_load();
+        assert(g_settings.hud_edges == (atoi(argv[2]) != 0));
+        settings_save();
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "audio-output")) {  // SKY-84: the sound output (0 stereo, 1 mono, 2 5.1, 3 7.1) round-trips
+        settings_load();
+        assert(g_settings.audio_output == atoi(argv[2]));
+        settings_save();
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "texpack")) {  // the global texture-pack switch and its PNG size cap (0 = full)
         settings_load();
         assert(g_settings.texpack == (atoi(argv[2]) != 0));
@@ -223,6 +276,44 @@ int main(int argc, char **argv) {
         assert(g_settings.framegen == atoi(argv[2]));
         assert(g_settings.latency == atoi(argv[3]));
         settings_save();  // rewrite for the Python check
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "isa")) {  // CPU baseline: v3 (0) default, v2 (1) round-trips
+        settings_load();
+        assert(g_settings.game_isa == atoi(argv[2]));
+        settings_save();
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "movie-av1")) {  // AV1 CPU option: default off, 0/1/cpu/on round-trip
+        settings_load();
+        assert(g_settings.movie_av1 == (atoi(argv[2]) != 0));
+        settings_save();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "reload")) {  // in-place reboot rereads the ini (e.g. a changed language)
+        settings_load();
+        assert(!strcmp(settings_language(), "es"));
+        const char *path = getenv("LARECOMP_SETTINGS");
+        assert(path && *path);
+        FILE *f = fopen(path, "w");
+        assert(f);
+        fputs("language = de\n", f);
+        assert(fclose(f) == 0);
+        settings_load();
+        assert(!strcmp(settings_language(), "de"));
+        f = fopen(path, "w");
+        assert(f);
+        fputs("language = es-419\n", f);
+        assert(fclose(f) == 0);
+        settings_load();
+        assert(!strcmp(settings_language(), "es"));  // #47: LatAm Spanish is selectable; the game still reads plain "es"
+        assert(!strcmp(settings_language_name(), "Spanish (LatAm)"));
+        f = fopen(path, "w");
+        assert(f);
+        fputs("language = de\n", f);
+        assert(fclose(f) == 0);
+        settings_load();
+        assert(!strcmp(settings_language(), "de"));
         return 0;
     }
     assert(argc == 2);

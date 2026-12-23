@@ -1,7 +1,7 @@
 // runtime/hle/sound_list.c: SS HD's actor sound list walks (issues #56, #62, #69), against lists built in memory.
 // An actor's sound list: sentinel at owner+0xd8, tail at sentinel+0x20, head at sentinel+0x28, count at sentinel+0x30;
 // a node (SoundInfo) has its actor at +0x08, its source at +0x10, prev at +0x20 and next at +0x28.
-// Built by tools/test_sound_list.py with the real sound_list.c; this file stands in for the kernel's region list.
+// Built by builder/crates/repotests/tests/ctests.rs with the real sound_list.c; this file stands in for the kernel's region list.
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

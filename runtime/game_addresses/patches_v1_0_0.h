@@ -1,5 +1,5 @@
-// SS 1.0.0's tables: patch sites and targets used by tools/patches.py and the runtime. Only SS's own sites; a new name is added only with the feature that uses it.
-// Keep values literal hex: tools/game_addresses.py reads this same file. Every game version has the same names.
+// SS 1.0.0's tables: patch sites and targets used by the lifter (builder/crates/sem/src/patch_table.rs) and the runtime. Only SS's own sites; a new name is added only with the feature that uses it.
+// Keep values literal hex: builder/crates/repotests/tests/game_addresses.rs and `skytools version-map` read this same file. Every game version has the same names.
 // These are guest addresses, not host pointers. Object field offsets remain with their structures.
 // An X-macro list (no include guard): included with GA_ADDR(name, value) defined (runtime/game_addresses.h).
 
@@ -12,7 +12,7 @@ GA_ADDR(G3D_CULL_ASPECT_SITE,             0x7000e28b90)
 GA_ADDR(ACTOR_CULL_ASPECT_SITE,           0x7000b663e4)
 
 // SS HD cheat code sites (runtime/ui/cheats.mm, Issue #23): the community Switch sites whose instruction words are
-// verified in both builds (tools/patches.py asserts the word at generation time).
+// verified in both builds (builder/crates/sem/src/patches.rs asserts the word at generation time).
 GA_ADDR(SS_INVINCIBLE_SITE,               0x7000ae3eb8)
 GA_ADDR(SS_MOVE_SPEED_SITE,               0x7000a57044)
 GA_ADDR(SS_RUN_SPEED_SITE,                0x7000a734cc)
@@ -20,7 +20,7 @@ GA_ADDR(SS_BEETLE_TIME_SITE,              0x7000279ce4)
 GA_ADDR(SS_HIT_RANGE_SITE,                0x7000ace198)
 GA_ADDR(SS_GAME_SPEED_SITE,               0x700104a198)
 // SS: the five walks of an actor's sound list (dAcBase_c::mSoundList): each walk's `csel node, sentinel, head, eq`;
-// it and the walk's next load are patched in tools/patches.py (issues #56 #62 #69: a node linked on into a dead
+// it and the walk's next load are patched in builder/crates/sem/src/patches.rs (issues #56 #62 #69: a node linked on into a dead
 // actor's list crashed the walks on the entering-Bazaar scene change). 1-3: postExecute's calc, 4-5: preDelete's.
 GA_ADDR(SOUND_LIST_WALK_1,                0x7000b1149c)
 GA_ADDR(SOUND_LIST_WALK_2,                0x7000ddc8fc)
@@ -30,8 +30,14 @@ GA_ADDR(SOUND_LIST_WALK_5,                0x7000ec608c)
 // SS: the NPC's SoundInfo::initSource loading the node's actor just before it appends the node (`ldr x10, [x19, #0x430]`):
 // reports a node that is already linked (issue #69: who linked the fortune teller's node into a second list)
 GA_ADDR(NPC_SOUND_INFO_APPEND_SITE,       0x700050d168)
+// SS: the music / effects volumes (#66): dSndControlPlayerVolume_c::apply storing a sound player's volume (`str s0, [x8, #0x50]`),
+// where the runtime learns the game's sound players, and nw4r::snd::BasicSound::UpdateParam reading it (`ldr s1, [x8, #0x50]`)
+GA_ADDR(SOUND_PLAYER_VOLUME_APPLY_SITE,  0x7000fa1abc)
+GA_ADDR(SOUND_PLAYER_VOLUME_LOAD_SITE,   0x700100ef54)
+// SS: dSndSourceEnemy_c::checkBattleBgmRelated loading the enemy's battle music level (`ldr w0, [x19, #0x228]`; #67)
+GA_ADDR(BATTLE_BGM_LEVEL_SITE,           0x7000f66188)
 
-// Arabic message alignment and nw4r text writer (tools/patches.py)
+// Arabic message alignment and nw4r text writer (builder/crates/sem/src/patches.rs)
 GA_ADDR(AR_ALIGN1,                    0x7000d406e8)
 GA_ADDR(AR_ALIGN2,                    0x7000d40794)
 GA_ADDR(AR_ALIGN3,                    0x7000d42418)
@@ -86,5 +92,9 @@ GA_ADDR(AR_PRINT_IMPL,                0x7001038da0)
 GA_ADDR(AR_CHAR_PRINT,                0x7001035f38)
 GA_ADDR(AR_SUBMIT,                    0x70010356ec)
 // SS: the camera's polar->position conversion (f_7000b51e38), where the native mouse look adds the mouse's motion
-// (tools/patches.py HOOKS, runtime/hle/hooks.c). 0: no address found for this build, the hook is left out there.
+// (builder/crates/sem/src/patches.rs HOOKS, runtime/hle/hooks.c). 0: no address found for this build, the hook is left out there.
 GA_ADDR(MOUSELOOK_POLAR_SITE,             0x0)
+// SS: where the game trusts something that can be gone (runtime/hle/game_guards.c): the end of a sound source's
+// destructor, and the Wing Ceremony clock's first use of the HUD. 0: not looked up in this build, the guard is left out.
+GA_ADDR(SOUND_SOURCE_GONE_SITE,           0x0)
+GA_ADDR(RACE_CLOCK_HUD_SITE,              0x0)

@@ -1,0 +1,17 @@
+{
+  "_comment": "Hashes of what the build produces from a genuine Skyward Sword HD 1.0.1 (no game data). tools/extract.py checks every step against them; a mismatch stops the build.",
+  "title_id": "01002DA013484000",
+  "version": 65536,
+  "display_version": "1.0.1",
+  "program_nca": "0123456789abcdef0123456789abcdef.nca",
+  "exefs_sha256": {
+    "main.npdm": "1b8117a999cfa13f81dad7f62a10cd9930aacfefa3f784f8cee131640c0c93bd",
+    "main": "9b0ccee24ad83fb044b051a7cfced18abca727869e0edf2cbdc37d39a6a155f5",
+    "sdk": "a1749047187c7af796dac2eed0454c544303994e92000903ed8884e6aba63f23",
+    "rtld": "618a5eaaf6ef20413869b2c88f443a2aea094b8f75b30837d56ce364117c5fd2"
+  },
+  "romfs": {
+    "size": 5280,
+    "sha256": "d532f291c42d00659e92c6f14b363f7635eb1d3e34d6da93e018645e4fe31f79"
+  }
+}

@@ -1,0 +1,11 @@
+// sorted, with the versions that have them (bit n: the n-th version of versions.h). Do not edit.
+#define ROMFS_SS_VERSIONS \
+    X(v1_0_0, 4, 18446744073710236612ull) \
+    X(v1_0_1, 3, 685005ull)
+// 6 entries; v1_0_0: 4 files, 18446744073710236612 bytes; v1_0_1: 3 files, 685005 bytes.
+{0x142a41e9a97c1d0eull, 1},
+{0x64d2b7febaa4f07cull, 3},
+{0x7a27985092a36ef2ull, 1},
+{0x819f54ffedc19dc8ull, 2},
+{0x819f55ffedc19f7bull, 1},
+{0xb9aa0c69d7955e14ull, 2},

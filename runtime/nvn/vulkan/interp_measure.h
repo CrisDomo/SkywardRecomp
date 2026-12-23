@@ -3,7 +3,7 @@
 // makes frames. In "measure" mode those extra images are the real picture again (no interpolation), so the [interp]
 // line shows whether this seam carries the presents at the game's frame rate.
 //
-// Pure C on purpose: no Vulkan headers, so tools/test_present_measure.py compiles and runs this decision alone.
+// Pure C on purpose: no Vulkan headers, so builder/crates/repotests/tests/ctests.rs compiles and runs this decision alone.
 #pragma once
 
 // Window images one game frame presents, and why when it is only one. A usable display refresh gets the real image

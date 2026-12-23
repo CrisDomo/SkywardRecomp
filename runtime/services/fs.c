@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
 #include <io.h>
@@ -17,12 +18,15 @@
 
 #include "../hle.h"
 #include "../ipc.h"
+#include "../game_find.h"
 #include "../game_addresses.h"
 #include "../platform.h"
 #include "../settings.h"
 #include "../paths.h"
 #include "../mods/mods_install.h"  // mods_name_disabled: one definition of "turned off" for the scanner and the mapper
+#include "../mods/linkle_repair.h"  // mods_repair_installed: before the overlay records the files' sizes
 #include "../romfs_build.h"
+#include "../save_mode.h"  // save/ or rando/<seed>/save/ per game mode
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -30,6 +34,17 @@
 #define FS_NOT_EMPTY MAKE_RESULT(2, 8)
 
 const char *g_save_dir = "save";
+static char g_save_dir_mode[400];  // the mode's folder (runtime/save_mode.h): save/ or rando/<seed>/save/
+static void save_dir_pick(void) {
+    if (getenv("LARECOMP_SAVE_DIR")) {  // test runs use a scratch copy
+        g_save_dir = getenv("LARECOMP_SAVE_DIR");
+        return;
+    }
+    if (g_save_dir && strcmp(g_save_dir, "save") && g_save_dir != g_save_dir_mode) return;  // (a test's own folder is kept)
+    extern const char *rt_data_root(void);
+    save_mode_set(rt_data_root(), g_save_dir_mode, sizeof g_save_dir_mode);
+    g_save_dir = g_save_dir_mode;
+}
 
 // ------------------------------------------------------------------ the base RomFS image
 // The game reads its data as one raw RomFS image. It's served from the player's romfs/ folder: the header and tables
@@ -113,12 +128,13 @@ static void base_close(void) {
 
 static void base_open(void) {
     if (g_base_open) return;
-    char path[1100], why[256] = "";
-    snprintf(path, sizeof path, "%s/region_common", g_romfs_dir);
-    struct stat sb;
-    if (stat(path, &sb) == 0 && romfs_layout(g_romfs_dir, &g_base, why, sizeof why)) {
+    char why[256] = "";
+    // The same marker the game-file search accepts: region_common, or the sound bank when an unpacker never created
+    // that folder (issues #94, #73).
+    if (game_is_romfs_dir(g_romfs_dir) && romfs_layout(g_romfs_dir, &g_base, why, sizeof why)) {
         LOG("[fs] romfs: %d files served from %s\n", g_base.nfiles, g_romfs_dir);
     } else {
+        char path[1100];
         snprintf(path, sizeof path, "%s.bin", g_romfs_dir);  // (an older version's image)
         g_base_fd = open(path, O_RDONLY);
         if (g_base_fd < 0) FATAL("cannot read the game data in %s %s(set up the game files on the start screen)\n",
@@ -198,6 +214,7 @@ static int ov_file_fd(int i) {
 bool g_arabic_active;
 static char arabic_root[1200];
 static void mounts_reset(void);
+static void mods_forget(void);
 RT_ON_RESET(fs_reset) {
     pthread_mutex_lock(&g_ov_lock);
     ov_fds_close();
@@ -211,9 +228,11 @@ RT_ON_RESET(fs_reset) {
     npatches = 0;
     rom_files = NULL, rom_nfiles = 0, rom_data_off = 0;
     g_arabic_active = false;
+    mods_forget();  // (mods switched, installed or reordered meanwhile: the next boot looks again)
     base_close();
     mounts_reset();  // (the old boot's mounts are gone with it)
     g_save_dir = "save";
+    save_dir_pick();
 }
 
 static int rom_cmp(const void *a, const void *b) {
@@ -244,6 +263,10 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // LARECOMP_NO_MODS=1: none.
 static char **g_mod_roots;
 static int g_mod_n = -1;
+static void mods_forget(void) {
+    for (int i = 0; i < g_mod_n; i++) free(g_mod_roots[i]);
+    g_mod_n = -1;
+}
 typedef struct { char name[128]; char root[1400]; } ModRoot;
 static char g_order_names[128][128];
 static int g_order_n;
@@ -294,9 +317,11 @@ static void add_root(ModRoot **rp, int *n, int *cap, const char *name, const cha
 static void mods_scan(void) {
     g_mod_n = 0;
     if (getenv("LARECOMP_NO_MODS")) return;
+    extern const char *rt_data_root(void);
     const char *root = rt_data_root();
     char base[1100];
     snprintf(base, sizeof base, "%s", root && *root ? root : ".");
+    mods_repair_installed(base);
     read_order(base);
     ModRoot *roots = NULL;
     int n = 0, cap = 0;
@@ -325,7 +350,8 @@ static void mods_scan(void) {
         }
         closedir(dh);
     }
-    qsort(roots, n, sizeof *roots, mod_root_cmp);
+    if (n) qsort(roots, n, sizeof *roots, mod_root_cmp);
+    LOG("[fs] mods: %d on, read at %lld\n", n, (long long)time(NULL));  // (skytools mods-verify reads this and the next lines)
     for (int i = 0; i < n; i++) LOG("[fs] mod: %s\n", roots[i].root);
     g_mod_roots = realloc(g_mod_roots, sizeof *g_mod_roots * (n ? n : 1));
     for (int i = 0; i < n; i++) g_mod_roots[i] = strdup(roots[i].root);
@@ -347,21 +373,170 @@ static bool mods_romfs_override(const char *path, char *out, size_t cap) {
     bool regional = !strncmp(path, "US/", 3) || !strncmp(path, "EU/", 3) || !strncmp(path, "JP/", 3);
     const char *dot = strrchr(path, '.'), *slash = strrchr(path, '/');
     int stem = dot && (!slash || dot > slash) ? (int)(dot - path) : 0;
+    // (only when nothing of an extension is left: "ObjectPack.arc" is the unpacked archive, not "ObjectPack.arc.LZ" under
+    // a shorter name. The game looks for it itself, so it is added beside the packed one: mods_add_files)
+    if (stem && memchr(slash ? slash : path, '.', (size_t)(dot - (slash ? slash : path)))) stem = 0;
     for (int i = 0; i < g_mod_n; i++) {
-        snprintf(out, cap, "%s/%s", g_mod_roots[i], path);
-        struct stat sb;
-        if (!stat(out, &sb) && S_ISREG(sb.st_mode)) return true;
+        char alt[1100];
+        if (mods_find_file(g_mod_roots[i], path, out, cap)) return true;
         if (stem) {
-            snprintf(out, cap, "%s/%.*s", g_mod_roots[i], stem, path);
-            if (!stat(out, &sb) && S_ISREG(sb.st_mode)) return true;
+            snprintf(alt, sizeof alt, "%.*s", stem, path);
+            if (mods_find_file(g_mod_roots[i], alt, out, cap)) return true;
         }
         if (regional) continue;
         for (int r = 0; r < 3; r++) {
-            snprintf(out, cap, "%s/%s%s", g_mod_roots[i], regions[r], path);
-            if (!stat(out, &sb) && S_ISREG(sb.st_mode)) return true;
+            snprintf(alt, sizeof alt, "%s%s", regions[r], path);
+            if (mods_find_file(g_mod_roots[i], alt, out, cap)) return true;
         }
     }
     return false;
+}
+
+// ---- files a mod adds
+// The game finds its files through the image's own tables (it walks them itself), so a file the game's RomFS doesn't have
+// is invisible to it unless the tables get an entry. The console's LayeredFS shows such files; a randomizer ships over a
+// hundred (the archives of the items it moves). Entries are added for the files of the enabled mods that replace nothing,
+// in folders the game already has (a new folder would need directory entries too: logged, skipped). The extended file table is
+// served from past the end of the image, the directory table's file heads and the file hash table are patched in place.
+typedef struct { char *rel, *host; } AddedFile;
+// "<path>.LZ" is served from a mod earlier in the order than the one at root. The game takes an unpacked archive before the
+// packed one of the same name, so adding "<path>" from a later mod would turn the order around.
+static bool packed_by_earlier(const char *root, const char *path) {
+    char lz[1510];
+    snprintf(lz, sizeof lz, "%s.LZ", path);
+    for (int i = 0; i < g_mod_n && strcmp(g_mod_roots[i], root); i++) {
+        size_t rl = strlen(g_mod_roots[i]);
+        for (int k = 0; k < ov_n; k++)
+            if (ov[k].path && !strncmp(ov[k].path, g_mod_roots[i], rl) && ov[k].path[rl] == '/' && !strcasecmp(ov[k].path + rl + 1, lz)) return true;
+    }
+    return false;
+}
+static void mods_collect(const char *root, const char *rel, AddedFile **out, int *n, int *cap, int depth) {
+    char dir[1500];
+    snprintf(dir, sizeof dir, "%s%s%s", root, *rel ? "/" : "", rel);
+    DIR *d = opendir(dir);
+    if (!d || depth > 8) { if (d) closedir(d); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char r[1500], host[1700];
+        snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", e->d_name);
+        snprintf(host, sizeof host, "%s/%s", root, r);
+        struct stat sb;
+        if (stat(host, &sb)) continue;
+        if (S_ISDIR(sb.st_mode)) { mods_collect(root, r, out, n, cap, depth + 1); continue; }
+        if (!S_ISREG(sb.st_mode)) continue;
+        size_t rl = strlen(r);
+        if (rl > 11 && !strcmp(r + rl - 11, ".bak-linkle")) continue;  // (the model repair's backup, not a game file)
+        bool used = false;  // (a replacement: already served)
+        // A file the game has itself is a replacement, never an addition: when it isn't the one served, another mod
+        // earlier in the order won it. Adding it put a second entry in front of the winner's, and the game took that one.
+        for (int k = 0; k < rom_nfiles && !used; k++) used = !strcasecmp(rom_files[k].path, r);
+        for (int k = 0; k < ov_n && !used; k++) used = ov[k].path && !strcmp(ov[k].path, host);
+        used = used || packed_by_earlier(root, r);
+        for (int k = 0; k < *n && !used; k++) used = !strcasecmp((*out)[k].rel, r);  // (an earlier mod's file of that name wins)
+        if (used) continue;
+        if (*n == *cap) *cap = *cap ? *cap * 2 : 64, *out = realloc(*out, sizeof **out * (size_t)*cap);
+        // the game asks for an unpacked archive by its packed one's name: that name's letter case
+        for (int k = 0; k < rom_nfiles; k++)
+            if (strlen(rom_files[k].path) == rl + 3 && !strncasecmp(rom_files[k].path, r, rl) && !strcasecmp(rom_files[k].path + rl, ".LZ"))
+                memcpy(r, rom_files[k].path, rl);
+        (*out)[*n] = (AddedFile){strdup(r), strdup(host)};
+        ++*n;
+    }
+    closedir(d);
+}
+
+static void mods_add_files(uint64_t *h, uint8_t *dmeta, uint32_t dsz, const uint8_t *fmeta, uint64_t fsz) {
+    if (g_mod_n <= 0) return;
+    if (!ov_end) ov_end = (base_size() + 0xF) & ~0xFull;  // (no replacement yet: the appended region starts here)
+    AddedFile *add = NULL;
+    int nadd = 0, capadd = 0;
+    for (int i = 0; i < g_mod_n; i++) mods_collect(g_mod_roots[i], "", &add, &nadd, &capadd, 0);
+    if (!nadd) return;
+    uint64_t fh_off = h[5], fh_size = h[6];
+    uint32_t nb = (uint32_t)(fh_size / 4);
+    uint32_t *fhash = nb ? malloc(fh_size) : NULL;
+    if (!fhash || base_pread(fhash, fh_size, fh_off) != (ssize_t)fh_size) { free(fhash); goto done; }
+    // the directories by path
+    int nd = 0, dcap = 256;
+    struct { uint32_t off; char path[1024]; } *dirs = malloc(sizeof *dirs * (size_t)dcap);
+    for (uint32_t o = 0; o + 0x18 <= dsz;) {
+        uint32_t namelen;
+        memcpy(&namelen, dmeta + o + 0x14, 4);
+        if (nd == dcap) dcap *= 2, dirs = realloc(dirs, sizeof *dirs * (size_t)dcap);
+        dirs[nd].off = o;
+        rom_dir_path(dmeta, dsz, o, dirs[nd].path, sizeof dirs[nd].path);
+        nd++;
+        o += 0x18 + ((namelen + 3) & ~3u);
+    }
+    uint8_t *ext = malloc(fsz);  // the extended file table: the existing one (with the replacements), then the new entries
+    memcpy(ext, ov_meta ? ov_meta : fmeta, fsz);
+    uint64_t ext_size = fsz;
+    int added = 0, skipped = 0;
+    for (int i = 0; i < nadd; i++) {
+        char *slash = strrchr(add[i].rel, '/');
+        const char *name = slash ? slash + 1 : add[i].rel;
+        char dirpath[1024];
+        snprintf(dirpath, sizeof dirpath, "%.*s", slash ? (int)(slash - add[i].rel + 1) : 0, add[i].rel);
+        int di = -1;
+        for (int k = 0; k < nd && di < 0; k++) if (!strcasecmp(dirs[k].path, dirpath)) di = k;
+        size_t nl = strlen(name);
+        struct stat sb;
+        if (di < 0 || nl > 255 || stat(add[i].host, &sb)) {
+            if (skipped++ < 5) LOG("[fs] mods: %s is not in the game's RomFS and is not added (%s)\n", add[i].rel,
+                                    di < 0 ? "the game has no such folder" : "unusable");
+            continue;
+        }
+        uint32_t parent = dirs[di].off, entry = (uint32_t)ext_size, bucket = romfs_name_hash(parent, name) % nb;
+        uint64_t esize = 0x20 + ((nl + 3) & ~3ull);
+        ext = realloc(ext, ext_size + esize);
+        uint8_t *e = ext + ext_size;
+        memset(e, 0, esize);
+        uint64_t rel = ov_end - rom_data_off, size = (uint64_t)sb.st_size;
+        uint32_t nl32 = (uint32_t)nl;
+        memcpy(e, &parent, 4);
+        memcpy(e + 4, dmeta + parent + 0xC, 4);  // (the folder's first file becomes this one's sibling)
+        memcpy(e + 8, &rel, 8);
+        memcpy(e + 0x10, &size, 8);
+        memcpy(e + 0x18, &fhash[bucket], 4);  // (and the bucket's first becomes its hash sibling)
+        memcpy(e + 0x1C, &nl32, 4);
+        memcpy(e + 0x20, name, nl);
+        memcpy(dmeta + parent + 0xC, &entry, 4);
+        fhash[bucket] = entry;
+        ext_size += esize;
+        if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
+        ov[ov_n] = (Overlay){ov_end, size, strdup(add[i].host), false, NULL};
+        ov_n++;
+        ov_end = (ov_end + size + 0xF) & ~0xFull;
+        added++;
+    }
+    if (skipped > 5) LOG("[fs] mods: %d more files not added\n", skipped - 5);
+    if (added) {
+        if (npatches + 4 > 8) { LOG("[fs] mods: no room to add files\n"); goto cleanup; }
+        uint8_t *hdr = calloc(1, 0x50);
+        if (base_pread(hdr, 0x50, 0) != 0x50) { free(hdr); goto cleanup; }
+        uint64_t table_at = ov_end;
+        memcpy(hdr + 0x38, &table_at, 8);  // the file table's new place and size
+        memcpy(hdr + 0x40, &ext_size, 8);
+        if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
+        ov[ov_n] = (Overlay){table_at, ext_size, NULL, false, ext};
+        ov_n++;
+        ov_end = (ov_end + ext_size + 0xF) & ~0xFull;
+        uint8_t *dcopy = malloc(dsz);
+        memcpy(dcopy, dmeta, dsz);
+        patches[npatches++] = (Patch){0, 0x50, hdr};
+        patches[npatches++] = (Patch){h[3], dsz, dcopy};
+        patches[npatches++] = (Patch){fh_off, fh_size, (uint8_t *)fhash};
+        patches[npatches++] = (Patch){table_at, ext_size, ext};  // (freed with the others; served from the overlay)
+        fhash = NULL, ext = NULL;
+        LOG("[fs] mods: %d files added to the game's RomFS\n", added);
+    }
+cleanup:
+    free(fhash), free(ext), free(dirs);
+done:
+    for (int i = 0; i < nadd; i++) free(add[i].rel), free(add[i].host);
+    free(add);
 }
 
 static bool arabic_pack_ready(void) {
@@ -439,6 +614,7 @@ static void rom_index(void) {
         ov_end = (ov_end + size + 0xF) & ~0xFull;
     }
     if (nmod) LOG("[fs] mods: %d romfs files replaced\n", nmod);
+    mods_add_files(h, dmeta, (uint32_t)dsz, fmeta, fsz);
     if (ov_meta) { patches[npatches++] = (Patch){ov_meta_off, ov_meta_size, ov_meta}; }
     // The game's own files (the crash dialog checks them), their sizes summed, and the
     // files that aren't the game's named. Copies of the game code at the root (game_romfs_exefs_copy) are left out.
@@ -1067,7 +1243,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
 
 static Service *open_host_fs(const char *sub) {
     HostFs *fs = calloc(1, sizeof *fs);
-    if (getenv("LARECOMP_SAVE_DIR")) g_save_dir = getenv("LARECOMP_SAVE_DIR");  // test runs use a scratch copy
+    save_dir_pick();  // (the mode's folder: save/, or rando/<seed>/save/ while a randomizer code mod is on)
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "%s", fs->root);

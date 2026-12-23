@@ -1,0 +1,8 @@
+flat 1
+success 0
+reason can only be applied to a base game in a .nup
+base base.dnsp
+update update.nup
+keys -
+mtime 1700000000
+run 1 update 1 tamper 0

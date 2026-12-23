@@ -107,11 +107,19 @@ typedef struct {
     SDL_AudioStream *stream;
     FILE *wav;
     uint32_t wav_bytes;
-    int underruns;  // callbacks that needed more than a few blocks
+    int underruns;  // output frames the callback had to pad with silence (ring empty)
     int sink_logged;
-    float res[2 * 4096];  // rendered frames carried to the next callback
-    int res_n;
-    bool threaded;  // renderer_tick runs (no device stream)
+    // Mixer thread -> SDL callback ring: the mixer renders one sample_count block per 5 ms (the game's audio event
+    // pace), the callback drains this ring on the device clock (and the output gain is applied on the way in).
+    // Frames are stored with an 8-float stride.
+    float *ring;
+    int ring_cap, ring_rd, ring_wr, ring_n, ring_och, ring_prime;
+    pthread_mutex_t ring_lock;
+    pthread_cond_t ring_cond;
+    int dev_frames, dev_freq;
+    uint64_t stat_updates;
+    int out_ch;  // device stream channels: 8 (7.1), 6 (5.1) (SKY-84) or 0 / 2 (stereo)
+    bool mono;   // the Mono output: both ears carry the mean
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
 } Renderer;
@@ -715,7 +723,10 @@ static void apply_effects(Renderer *r, int32_t mix_id, Mix *m) {
 static int hf_log = -1;
 static double hf[1024];
 
-static void render_frame(Renderer *r, float *stereo) {
+static inline int out_ch(const Renderer *r) { return r->out_ch == 8 ? 8 : r->out_ch == 6 ? 6 : 2; }
+
+// out: N frames of out_ch(r) floats (stereo; FL FR FC LFE BL BR in 5.1; plus SL SR in 7.1).
+static void render_frame(Renderer *r, float *out) {
     if (hf_log < 0) hf_log = getenv("LARECOMP_AUDIO_HF") ? 1 : 0;
     uint32_t N = r->sample_count;
     for (uint32_t m = 0; m < r->nmix; m++)
@@ -850,13 +861,23 @@ static void render_frame(Renderer *r, float *stereo) {
         }
         LOG("\n");
     }
-    // final mix -> device sink, whose input slots follow the input count (audio_downmix.h) -> stereo
+    // final mix -> device sink, whose input slots follow the input count (audio_downmix.h) -> stereo, or the six
+    // slots as they are on a 5.1 stream (a game sink with fewer inputs on a 5.1 stream plays on the front pair)
+    const int och = out_ch(r);
     for (uint32_t i = 0; i < N; i++) {
         float ch[6] = {0};
         if (f && r->sink_used)
             for (int c = 0; c < r->sink_inputs && c < 6; c++)
                 if (r->sink_input[c] < f->bufs) ch[c] = f->buf[r->sink_input[c] * N + i] * f->volume;
-        audio_downmix_stereo(ch, r->sink_inputs, stereo + i * 2);
+        float *o = out + i * och;
+        if (och > 2 && r->sink_inputs == 6) {
+            if (och == 8) audio_sink_8(ch, o);
+            else audio_sink_6(ch, o);
+        } else {
+            audio_downmix_stereo(ch, r->sink_inputs, o);
+            if (och > 2) memset(o + 2, 0, (size_t)(och - 2) * sizeof(float));
+            if (r->mono) audio_mono(o);
+        }
     }
 }
 
@@ -881,78 +902,149 @@ static void wav_header(FILE *f, uint32_t bytes) {
     fseek(f, 0, SEEK_END);
 }
 
-// SDL pulls exactly what the device needs, so the mixer is paced by the audio clock: no underrun from a late
-// producer tick and no drift against the device's own rate. One sample_count block is rendered per refill and
-// the remainder is carried to the next call, so any chunk size SDL asks for works.
+// SDL pulls exactly what the device needs; the mixer thread renders into the ring at one sample_count block per
+// sample_rate tick (so the game's audio event fires at its 200 Hz pace, not in a callback burst) and this callback
+// only drains the ring on the device clock. A short ring pads silence and counts an underrun.
 static void SDLCALL audio_feed(void *arg, SDL_AudioStream *st, int additional, int total) {
     (void)total;
     Renderer *r = arg;
-    int block = (int)(2 * sizeof(float) * (r->sample_count > 4096 ? 4096 : r->sample_count));
-    if (additional > 3 * block) {  // the device asked for more than a few blocks at once: the mixer ran late
-        r->underruns++;
-        if (r->underruns == 1 || r->underruns % 100 == 0)
-            LOG("[audren] late callbacks %d (needs %d bytes, block %d)\n", r->underruns, additional, block);
-    }
-    float g = out_gain();  // manual: SDL stream calls from inside its own callback can deadlock
-    while (additional >= (int)(2 * sizeof(float))) {
-        if (!r->res_n) {
-            pthread_mutex_lock(&r->lock);
-            if (r->state == 0) { render_frame(r, r->res); r->elapsed_frames++; }
-            else memset(r->res, 0, (size_t)block);
-            pthread_mutex_unlock(&r->lock);
-            r->res_n = block / (int)(2 * sizeof(float));
-            if (r->wav && r->state == 0) {
-                fwrite(r->res, 1, (size_t)block, r->wav);
-                r->wav_bytes += (uint32_t)block;
-                if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
-            }
-            if (g != 1.0f) for (int i = 0; i < 2 * r->res_n; i++) r->res[i] *= g;
-            pthread_mutex_lock(&g_klock);
-            kernel_signal(r->event);
-            pthread_mutex_unlock(&g_klock);
+    float tmp[8 * 256];
+    const int maxf = (int)(sizeof tmp / (8 * sizeof(float)));
+    static const float zeros[512] = {0};
+    while (additional > 0) {
+        int och, fb, avail;
+        pthread_mutex_lock(&r->ring_lock);
+        och = r->ring_och;
+        fb = (och ? och : 2) * (int)sizeof(float);
+        avail = r->ring_n;
+        if (additional < fb) {  // a partial frame: pad it and finish
+            pthread_mutex_unlock(&r->ring_lock);
+            SDL_PutAudioStreamData(st, zeros, additional);
+            return;
         }
-        int n = additional / (int)(2 * sizeof(float));
-        if (n <= 0) break;  // less than one frame left: never spin
-        if (n > r->res_n) n = r->res_n;
-        int bytes = n * (int)(2 * sizeof(float));
-        SDL_PutAudioStreamData(st, r->res, bytes);
-        memmove(r->res, r->res + 2 * n, (size_t)(r->res_n - n) * 2 * sizeof(float));
-        r->res_n -= n;
-        additional -= bytes;
+        if (avail > 0) {
+            int n = additional / fb;
+            if (n > avail) n = avail;
+            if (n > maxf) n = maxf;
+            for (int i = 0; i < n; i++) {
+                const float *src = &r->ring[(size_t)((r->ring_rd + i) % r->ring_cap) * 8];
+                memcpy(&tmp[i * och], src, (size_t)fb);
+            }
+            r->ring_rd = (r->ring_rd + n) % r->ring_cap;
+            r->ring_n -= n;
+            pthread_cond_broadcast(&r->ring_cond);
+            pthread_mutex_unlock(&r->ring_lock);
+            int bytes = n * fb;
+            SDL_PutAudioStreamData(st, tmp, bytes);
+            additional -= bytes;
+            continue;
+        }
+        pthread_mutex_unlock(&r->ring_lock);
+        int bytes = additional;
+        if (bytes > fb) bytes = (bytes / fb) * fb;
+        int missing = bytes / fb;
+        int before = r->underruns;
+        r->underruns += missing;
+        if (missing && (before == 0 || r->underruns / 1000 != before / 1000))
+            LOG("[audren] output underrun: %d frames total (needs %d bytes, %d queued)\n", r->underruns, additional, avail);
+        while (bytes > 0) {
+            int c = bytes < (int)sizeof zeros ? bytes : (int)sizeof zeros;
+            SDL_PutAudioStreamData(st, zeros, c);
+            bytes -= c;
+        }
+        additional -= missing * fb;
+        if (additional > 0 && additional < fb) {  // a partial frame: pad it and stop
+            SDL_PutAudioStreamData(st, zeros, additional);
+            additional = 0;
+        }
     }
 }
 
-// Without a device stream (LARECOMP_NO_AUDIO, or SDL failed to open one) the mixer is still clock-paced, so the
-// guest's audio event keeps firing and the WAV dump still records what we would have played.
+// Mixer thread: one sample_count block per sample_rate tick (the guest's 200 Hz audio event cadence), paced by
+// CLOCK_MONOTONIC and, with a device stream, by the ring (waits while full, catches up when low). Blocks go to the
+// ring for the SDL callback; without a device the thread alone keeps the guest's event and WAV dump going.
 static void *renderer_tick(void *arg) {
     Renderer *r = arg;
-    float out[2 * 4096];
+    float out[8 * 4096];
     uint32_t N = r->sample_count > 4096 ? 4096 : r->sample_count;
-    int frame_bytes = (int)(N * 2 * sizeof(float));
-    uint64_t next = 0;
+    uint64_t block_ns = (uint64_t)N * 1000000000ull / r->sample_rate;
+    uint64_t next = 0, stat_t0 = 0, stat_frames = 0, stat_upd0 = 0;
     struct timespec now;
+    static int stat_on = -1;
+    if (stat_on < 0) stat_on = getenv("LARECOMP_AUDIO_STAT") ? 1 : 0;
     while (!r->quit) {
+        if (__atomic_load_n(&r->stream, __ATOMIC_ACQUIRE) && r->ring) {
+            pthread_mutex_lock(&r->ring_lock);
+            while (!r->quit && r->ring_n + (int)N > r->ring_cap) pthread_cond_wait(&r->ring_cond, &r->ring_lock);
+            pthread_mutex_unlock(&r->ring_lock);
+        }
         clock_gettime(CLOCK_MONOTONIC, &now);
-        uint64_t t = now.tv_sec * 1000000000ull + now.tv_nsec;
+        uint64_t t = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
         if (!next) next = t;
-        if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
-        next += (uint64_t)N * 1000000000ull / r->sample_rate;
+        if (__atomic_load_n(&r->stream, __ATOMIC_ACQUIRE) && r->ring) {
+            pthread_mutex_lock(&r->ring_lock);
+            int low = r->ring_n < 2 * (int)N;
+            pthread_mutex_unlock(&r->ring_lock);
+            if (low) next = t;  // below the two-block cushion: render now and re-phase
+        }
+        if (next > t) {
+            uint64_t d = next - t;
+            struct timespec ts = {(time_t)(d / 1000000000ull), (long)(d % 1000000000ull)};
+            nanosleep(&ts, NULL);
+        } else if (t - next > block_ns) {
+            next = t;  // resync after a long pause instead of bursting blocks
+        }
+        next += block_ns;
         pthread_mutex_lock(&r->lock);
-        if (r->state == 0) {
+        int active = r->state == 0;
+        if (active) {
             render_frame(r, out);
             r->elapsed_frames++;
         } else {
-            memset(out, 0, frame_bytes);
+            memset(out, 0, (size_t)N * (size_t)out_ch(r) * sizeof(float));
         }
-        pthread_mutex_unlock(&r->lock);
-        if (r->wav && r->state == 0) {
-            fwrite(out, 1, frame_bytes, r->wav);
-            r->wav_bytes += frame_bytes;
+        const int och = out_ch(r);
+        const int frame_bytes = (int)(N * (uint32_t)och * sizeof(float));
+        if (r->wav && active) {  // (the WAV dump is pre-gain, as before)
+            fwrite(out, 1, (size_t)frame_bytes, r->wav);
+            r->wav_bytes += (uint32_t)frame_bytes;
             if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
         }
+        const float g = out_gain();
+        if (__atomic_load_n(&r->stream, __ATOMIC_ACQUIRE) && r->ring) {
+            pthread_mutex_lock(&r->ring_lock);
+            if (r->ring_n + (int)N <= r->ring_cap) {
+                for (uint32_t i = 0; i < N; i++) {
+                    float *dst = &r->ring[(size_t)r->ring_wr * 8];
+                    if (g == 1.0f) memcpy(dst, &out[i * (uint32_t)och], (size_t)och * sizeof(float));
+                    else for (int c = 0; c < och; c++) dst[c] = out[i * (uint32_t)och + c] * g;
+                    r->ring_wr = (r->ring_wr + 1) % r->ring_cap;
+                }
+                if (r->ring_n == 0) r->ring_och = och;
+                r->ring_n += (int)N;
+                pthread_cond_broadcast(&r->ring_cond);
+            }
+            pthread_mutex_unlock(&r->ring_lock);
+        }
+        pthread_mutex_unlock(&r->lock);
         pthread_mutex_lock(&g_klock);
         kernel_signal(r->event);
         pthread_mutex_unlock(&g_klock);
+        if (stat_on) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t tn = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+            if (!stat_t0) { stat_t0 = tn; stat_upd0 = __atomic_load_n(&r->stat_updates, __ATOMIC_RELAXED); }
+            stat_frames++;
+            if (tn - stat_t0 >= 2000000000ull) {
+                double secs = (double)(tn - stat_t0) / 1e9;
+                uint64_t now_upd = __atomic_load_n(&r->stat_updates, __ATOMIC_RELAXED);
+                uint64_t upd = now_upd - stat_upd0;
+                LOG("[audren] stat: %.1fs blocks=%llu (%.1f/s) updates=%llu (%.1f/s) ring=%d underruns=%d\n", secs,
+                    (unsigned long long)stat_frames, stat_frames / secs, (unsigned long long)upd, upd / secs,
+                    r->ring ? r->ring_n : -1, r->underruns);
+                stat_t0 = tn; stat_frames = 0; stat_upd0 = now_upd;
+            }
+        }
     }
     return NULL;
 }
@@ -1118,6 +1210,7 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     oh[0] = h[0];
     uint32_t o = 0x40;
     pthread_mutex_lock(&r->lock);
+    __atomic_add_fetch(&r->stat_updates, 1, __ATOMIC_RELAXED);
     // memory pools: acknowledge attach/detach requests
     const uint8_t *pin = ip + 0x40 + behavior_sz;
     oh[2] = npools * 0x10;
@@ -1213,26 +1306,90 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     (void)resp;
 }
 
+// SKY-84: the sound output the player chose (Stereo, Mono, 5.1, 7.1), settled once so the game (GetActiveChannelCount)
+// and the stream always agree. stream = the device stream's channels, game = the channels the game is told to mix
+// for (the Switch mixes 5.1 at most, so a 7.1 stream is fed from a 6-channel game mix). 5.1 / 7.1 need a default
+// playback device with that many channels, else stereo is used. A WAV dump and a no-device run stay stereo.
+typedef struct { int stream, game; bool mono; } AudioPlan;
+
+static AudioPlan audio_plan(void) {
+    static AudioPlan plan;
+    static int cached = -1;
+    const int want = g_settings.audio_output;
+    if (cached == want) return plan;
+    cached = want;
+    plan = (AudioPlan){2, 2, false};
+    if (want == AUDIO_OUT_MONO) { plan.mono = true; return plan; }
+    if (want != AUDIO_OUT_51 && want != AUDIO_OUT_71) return plan;
+    if (getenv("LARECOMP_AUDIO_WAV") || (getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")))
+        return plan;
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return plan;
+    SDL_AudioSpec dev = {0};
+    int frames = 0, have = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, &frames)) have = dev.channels;
+    if (getenv("LARECOMP_AUDIO_DEVICE_CHANNELS")) have = atoi(getenv("LARECOMP_AUDIO_DEVICE_CHANNELS"));  // (test)
+    if (want == AUDIO_OUT_71 && have >= 8) plan.stream = 8, plan.game = 6;
+    else if (have >= 6) plan.stream = 6, plan.game = 6;  // 5.1, or 7.1 on a 5.1 device
+    LOG("[audren] sound output %s: device has %d channels -> %d-channel stream\n", want == AUDIO_OUT_71 ? "7.1" : "5.1",
+        have, plan.stream);
+    return plan;
+}
+
 static void renderer_open_output(Renderer *r) {
-    if (getenv("LARECOMP_AUDIO_WAV")) {
+    if (getenv("LARECOMP_AUDIO_WAV") && !r->wav) {
         r->wav = fopen(getenv("LARECOMP_AUDIO_WAV"), "wb");
         if (r->wav) wav_header(r->wav, 0);
     }
     if (getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) return;
-    // Test knob for device period size; must be set before the device opens (SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES).
-    // Without it, ask for ~23 ms at 44.1 kHz instead of the driver's 10 ms: a game-side update can hold the renderer
-    // lock long enough to miss a 10 ms deadline, which is heard as a short silence.
+    // Device period: ~23 ms at 44.1 kHz (1024 frames), so the callback drains the ring a few times per period and
+    // few wakeups are needed; LARECOMP_AUDIO_FRAMES overrides it (test knob, before the device opens).
     const char *frames = getenv("LARECOMP_AUDIO_FRAMES");
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames ? frames : "1024");
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
-    SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
-    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_feed, r);
-    if (!r->stream) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return; }
+    const AudioPlan plan = audio_plan();
+    r->out_ch = plan.stream, r->mono = plan.mono;
+    SDL_AudioSpec spec = {SDL_AUDIO_F32, r->out_ch, (int)r->sample_rate};
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!st) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); r->out_ch = 0; return; }
     SDL_AudioSpec dev;
     int dev_frames = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(r->stream), &dev, &dev_frames))
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(st), &dev, &dev_frames)) {
+        r->dev_freq = dev.freq;
+        r->dev_frames = dev_frames;
         LOG("[audren] driver %s, device %d Hz, %d frames/period\n", SDL_GetCurrentAudioDriver(), dev.freq, dev_frames);
-    SDL_ResumeAudioStreamDevice(r->stream);
+    }
+    const int N = r->sample_count > 4096 ? 4096 : (int)r->sample_count;
+    int blocks = 6;
+    if (r->dev_freq > 0 && r->dev_frames > 0) {
+        double need = (double)r->dev_frames * (double)r->sample_rate / (double)r->dev_freq;
+        blocks = (int)((need + N - 1) / N) + 4;  // one callback's worth + a four-block cushion
+        if (blocks < 4) blocks = 4;
+    }
+    if (r->ring_cap > 0 && blocks * N > r->ring_cap) blocks = r->ring_cap / N;
+    pthread_mutex_lock(&r->ring_lock);
+    r->ring_rd = r->ring_wr = r->ring_n = 0;
+    r->ring_och = plan.stream;
+    r->ring_prime = blocks * N;
+    pthread_mutex_unlock(&r->ring_lock);
+    __atomic_store_n(&r->stream, st, __ATOMIC_RELEASE);
+}
+
+// Wait (bounded) until the mixer thread has primed the ring, then start the device stream.
+static void renderer_prime_and_resume(Renderer *r) {
+    if (!r->stream) return;
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_nsec += 200000000;
+    if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+    pthread_mutex_lock(&r->ring_lock);
+    while (!r->quit && r->ring_n < r->ring_prime) {
+        if (pthread_cond_timedwait(&r->ring_cond, &r->ring_lock, &dl) != 0) break;
+    }
+    pthread_mutex_unlock(&r->ring_lock);
+    if (r->stream) {
+        SDL_SetAudioStreamGetCallback(r->stream, audio_feed, r);
+        SDL_ResumeAudioStreamDevice(r->stream);
+    }
 }
 
 static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1274,7 +1431,7 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 4: case 11: case 12: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
-    case 5: OUT(uint32_t, 0) = 2; resp_size(resp, 4); break;  // GetActiveChannelCount
+    case 5: OUT(uint32_t, 0) = (uint32_t)audio_plan().game; resp_size(resp, 4); break;  // GetActiveChannelCount (6: the game mixes 5.1)
     case 8: OUT(float, 0) = 1.0f; resp_size(resp, 4); break;
     default: break;
     }
@@ -1307,9 +1464,15 @@ SERVICE("audren:u", audren_u) {
         r->spl = calloc(r->nspl ? r->nspl : 1, sizeof(Splitter));
         r->dst = calloc(r->ndst ? r->ndst : 1, sizeof(SplitterDest));
         for (uint32_t i = 0; i < r->nspl; i++) r->spl[i].first = -1;
-        renderer_open_output(r);
+        const int N = r->sample_count > 4096 ? 4096 : (int)r->sample_count;
+        r->ring_cap = 16 * N;
+        r->ring = calloc((size_t)r->ring_cap * 8, sizeof(float));
+        pthread_mutex_init(&r->ring_lock, NULL);
+        pthread_cond_init(&r->ring_cond, NULL);
         r->event = kernel_create_event_pair(&r->event_w, &r->event_r);
-        if (!r->stream) { r->threaded = true; pthread_create(&r->thread, NULL, renderer_tick, r); }
+        renderer_open_output(r);
+        pthread_create(&r->thread, NULL, renderer_tick, r);
+        renderer_prime_and_resume(r);
         audio_track(r, NULL);
         LOG("[audren] renderer %u Hz, %u samples/frame, %u voices, %u mixes, %u mix buffers, %u splitters, %u effects\n",
             r->sample_rate, r->sample_count, r->voices, r->nmix, r->mix_buffers, r->splitters, r->effects);
@@ -1356,6 +1519,63 @@ static void audio_track(Renderer *r, AudioOut *a) {
     pthread_mutex_unlock(&g_track_lock);
 }
 
+// The Sound output setting changed while the game runs (the Audio page): every live renderer takes the new layout
+// at once. Mono is an in-place downmix change; a different channel count (2 / 6 / 8) closes its output stream and
+// opens a new one (same renderer and callback), so the game keeps playing without a restart.
+void audio_output_apply(void) {
+    Renderer *list[8];
+    pthread_mutex_lock(&g_track_lock);
+    memcpy(list, g_rens, sizeof list);
+    pthread_mutex_unlock(&g_track_lock);
+    const AudioPlan plan = audio_plan();
+    for (int i = 0; i < 8; i++) {
+        Renderer *r = list[i];
+        if (!r) continue;
+        if (r->out_ch != plan.stream) {
+            SDL_AudioStream *old = __atomic_load_n(&r->stream, __ATOMIC_ACQUIRE);
+            if (old) {
+                SDL_PauseAudioStreamDevice(old);
+                SDL_DestroyAudioStream(old);  // (waits for a callback in flight: no lock held across it)
+            }
+            pthread_mutex_lock(&r->lock);
+            __atomic_store_n(&r->stream, NULL, __ATOMIC_RELEASE);
+            r->out_ch = plan.stream;
+            r->mono = plan.mono;
+            pthread_mutex_lock(&r->ring_lock);
+            r->ring_rd = r->ring_wr = r->ring_n = 0;  // (queued frames were in the old layout)
+            r->ring_och = plan.stream;
+            pthread_cond_broadcast(&r->ring_cond);
+            pthread_mutex_unlock(&r->ring_lock);
+            pthread_mutex_unlock(&r->lock);
+            renderer_open_output(r);
+            renderer_prime_and_resume(r);
+            LOG("[audren] sound output: %d-channel stream%s\n", plan.stream, plan.mono ? " (mono)" : "");
+        } else if (r->mono != plan.mono) {
+            pthread_mutex_lock(&r->lock);
+            r->mono = plan.mono;
+            pthread_mutex_unlock(&r->lock);
+            LOG("[audren] sound output: %s\n", plan.mono ? "mono" : "stereo");
+        }
+    }
+}
+
+// LARECOMP_AUDIO_OUTPUT_AT=<frame>:<stereo|mono|5.1|7.1>[,<frame>:<what>...] (test): the Sound output setting
+// changes at those presented frames, as the Audio page would, and is applied at once
+void audio_test_frame(uint64_t frame) {
+    static const char *next = (const char *)-1;
+    if (next == (const char *)-1) next = getenv("LARECOMP_AUDIO_OUTPUT_AT");
+    while (next && *next) {
+        long at; char what[16]; int used = 0;
+        if (sscanf(next, "%ld:%15[^,]%n", &at, what, &used) < 2 || !used || (long)frame < at) return;
+        next += used;
+        if (*next == ',') next++;
+        g_settings.audio_output = !strcmp(what, "mono") ? AUDIO_OUT_MONO : !strcmp(what, "5.1") ? AUDIO_OUT_51
+                                   : !strcmp(what, "7.1") ? AUDIO_OUT_71 : AUDIO_OUT_STEREO;
+        LOG("[test] sound output -> %s at frame %ld\n", what, at);
+        audio_output_apply();
+    }
+}
+
 static void audout_free(AudioOut *a) {
     a->quit = true;
     pthread_join(a->thread, NULL);
@@ -1384,11 +1604,18 @@ RT_ON_RESET(audio_reset) {
         Renderer *r = g_rens[i];
         if (r) {
             r->quit = true;
-            if (r->threaded) pthread_join(r->thread, NULL);
-            if (r->stream) SDL_DestroyAudioStream(r->stream);
+            pthread_mutex_lock(&r->ring_lock);
+            pthread_cond_broadcast(&r->ring_cond);
+            pthread_mutex_unlock(&r->ring_lock);
+            pthread_join(r->thread, NULL);
+            SDL_AudioStream *st = __atomic_load_n(&r->stream, __ATOMIC_ACQUIRE);
+            if (st) SDL_DestroyAudioStream(st);
             if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
             for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);
             free(r->voice), free(r->chres), free(r->chst), free(r->mix), free(r->fx);  // (reverb delay lines leak)
+            free(r->ring);
+            pthread_cond_destroy(&r->ring_cond);
+            pthread_mutex_destroy(&r->ring_lock);
             free(r);
             g_rens[i] = NULL;
             n++;

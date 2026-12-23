@@ -120,6 +120,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    // The checksum list is the chosen release's own, wherever it stands in the list.
+    {
+        const std::string base = "https://github.com/Ramasanjaya22/SkywardRecomp/releases/download/";
+        const std::string json = "[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"" + base + "ci-test-9/SHA256SUMS\"},"
+                                 "{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"" + base + "v0.9.2/SHA256SUMS\"}]";
+        CHECK(update_release_sums_url(json, "v0.9.2") == base + "v0.9.2/SHA256SUMS", "another release's list was taken");
+        CHECK(update_release_sums_url(json, "v0.9.3").empty(), "a release without a list got one");
+    }
+
     if (fails) { printf("%d failed\n", fails); return 1; }
     printf("update install: all passed\n");
     return 0;

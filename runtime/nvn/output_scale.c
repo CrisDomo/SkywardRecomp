@@ -59,7 +59,7 @@
 // 60 - only when the floor is predicted to fit the faster rate with 20% to spare for 2 s (after 10 s, doubling each
 // time that fails or is undone within 30 s), and starts over when W changes (another upscaler / anti-aliasing / window
 // size). Frames that don't wait (mailbox: a frame every G + W) keep going down to the floor: there every step down is
-// a faster frame. tools/test_dynres.py: the controller against a simulated GPU (the UHD 770 cases).
+// a faster frame. builder/crates/repotests/tests/native_tests.rs: the controller against a simulated GPU (the UHD 770 cases).
 // Frame generation's GPU work (the maker's submissions, in the backend's game figure) is taken out before any of this:
 // it is not the game's cost, and no budget here was raised for it (plan todo 14; fg_account.h).
 #define DYN_N 30            // frames per decision (~half a second)

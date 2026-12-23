@@ -1,0 +1,8 @@
+flat 1
+success 0
+reason not from an .nsp
+base base.nup
+update update.nsp
+keys -
+mtime 1700000000
+run 1 update 1 tamper 0

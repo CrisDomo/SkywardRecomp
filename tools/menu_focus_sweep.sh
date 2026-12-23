@@ -14,45 +14,8 @@
 # can show a held key's repeat as a step too many.
 cd "$(dirname "$0")/.."
 N=8  # pages in game: Video, Audio, Cheats, General, Controls, Saves, Mods, Quit
-read -r END SPEC < <(python3 - "$N" "${STEPS:-75}" <<'EOF'
-import sys
-n, steps = int(sys.argv[1]), int(sys.argv[2])
-ev, f, cur = [], 2600, 0
-def press(btn, frames=2, gap=12):
-    global f
-    ev.append(f"{f}:sdlpad:{btn}:{frames}")
-    f += frames + gap
-ev.append(f"{f}:sdlpad:back:30"); ev.append(f"{f + 5}:sdlpad:start:10"); f += 80  # open the menu (Video)
-press("dpad_down", gap=20); press("dpad_up", gap=20)  # (first Down after opening; Up back to the nav rail)
-# every page: Down through every row past the bottom, then Up through every row past the top (onto the rail)
-for t in range(n):
-    if t: press("rshoulder", gap=12)
-    for _ in range(steps): press("dpad_down", gap=10)
-    for _ in range(steps): press("dpad_up", gap=10)
-cur = n - 1
-case = 0
-for d in (1, -1):
-    for k in range(1, n):
-        for s in range(n):
-            # to tab s (the shorter way round)
-            r = (s - cur) % n
-            for _ in range(r if r <= n // 2 else n - r):
-                press("rshoulder" if r <= n // 2 else "lshoulder", gap=10)
-            if case % 2 == 0:  # deep in the page it leaves
-                press("dpad_down", gap=10)
-                ev.append(f"{f}:sdlpad:dpad_down:100"); f += 115
-            for _ in range(k):
-                press("rshoulder" if d > 0 else "lshoulder", gap=10)
-            press("dpad_down", gap=20)
-            press("dpad_up", gap=20)
-            cur = (s + d * k) % n
-            case += 1
-ev.append(f"{f}:sdlpad:guide:2"); f += 60  # close (Home)
-ev.append(f"{f}:sdlpad:guide:2"); f += 60  # open again
-press("dpad_down", gap=30)
-print(f + 30, ",".join(ev))
-EOF
-)
+SK=builder/target/release/skytools; [ -x "$SK" ] || SK="cargo run -q --release --manifest-path builder/Cargo.toml -p skyward-tools --"
+read -r END SPEC < <($SK menu-focus-events "$N" "${STEPS:-75}")
 tools/fresh_save.sh focus_sweep >/dev/null
 LARECOMP_HIDDEN=1 LARECOMP_NO_AUDIO=1 LARECOMP_NO_MOVIE_AUDIO=1 LARECOMP_SAVE_DIR=build/focus_sweep LARECOMP_WINDOW=960x540 \
 LARECOMP_MENU_FOCUS_LOG=1 SHOT_ID=focus_sweep \

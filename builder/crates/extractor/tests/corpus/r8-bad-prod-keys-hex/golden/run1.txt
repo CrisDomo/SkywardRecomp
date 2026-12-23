@@ -1,0 +1,3 @@
+exit 1
+stdout Base game: base.dnsp
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json

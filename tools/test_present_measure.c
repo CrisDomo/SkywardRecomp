@@ -1,4 +1,4 @@
-// interp_measure.h: the LARECOMP_INTERP=measure present count. Built and run by tools/test_present_measure.py.
+// interp_measure.h: the LARECOMP_INTERP=measure present count. Built and run by builder/crates/repotests/tests/ctests.rs.
 #include <stdio.h>
 
 #include "nvn/vulkan/interp_measure.h"

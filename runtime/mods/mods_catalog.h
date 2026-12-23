@@ -11,15 +11,13 @@ extern "C" {
 #endif
 
 typedef struct {
-    int id;            // GameBanana mod id
-    int file_id;       // resolved on install; 0 until then
-    uint64_t size;     // resolved on install
+    int id;              // GameBanana mod id
+    int likes, views;
+    uint64_t added, modified;  // unix seconds
     char name[160];
-    char author[64];   // submitter, may be empty
-    char category[48]; // e.g. "Textures", may be empty
-    char image[512];   // preview thumbnail URL, may be empty
-    char file[256];    // resolved on install
-    char url[512];     // resolved on install
+    char author[64];     // submitter, may be empty
+    char category[48];   // e.g. "Textures", may be empty
+    char image[256];     // preview for a card (530 px wide where the site has one), may be empty
 } ModsCatalogItem;
 
 typedef struct {
@@ -39,6 +37,7 @@ typedef struct {
     int file_id;
     char name[256];  // the server's file name: a multi-part rar's sibling names must be kept for libarchive
     char url[512];
+    char md5[33];    // may be empty
     uint64_t size;
 } ModsPart;
 typedef struct {
@@ -52,6 +51,36 @@ typedef struct {
 // (what the unpacker opens). Reuses the same parser as the list. On failure err is a plain reason.
 bool mods_catalog_resolve_parts(int id, int want_file_id, ModsParts *out, char *first_name, size_t first_size, char *err,
                                 size_t err_size);
+
+// One mod's own page: what the player reads before installing. Cached like the list.
+enum { MODS_DETAIL_IMAGES = 8, MODS_DETAIL_FILES = 16 };
+typedef struct {
+    int file_id;       // what mods_catalog_resolve_parts pins (a multi-part rar: its part 1)
+    char name[128];    // the archive's file name
+    char desc[160];    // the author's line about this file, may be empty
+    uint64_t size;     // every part together
+    uint64_t added;
+    int downloads;
+    char md5[33];      // may be empty
+    bool verified;     // the developer played this exact file (filled by mods_manager_page: mods_verified.h)
+    char verified_app[24], verified_note[160];
+    uint64_t verified_at;
+} ModsFileInfo;
+typedef struct {
+    int id;
+    char name[160], author[64], category[48];
+    char tagline[200];
+    char text[8192];   // plain text, paragraphs separated by newlines
+    char images[MODS_DETAIL_IMAGES][256];
+    int images_n;
+    ModsFileInfo files[MODS_DETAIL_FILES];  // the ones that can be installed, newest first
+    int files_n;
+    int likes, views, downloads;
+    uint64_t added, modified;
+} ModsDetails;
+bool mods_catalog_details(int id, const char *root, ModsDetails *out, char *err, size_t err_size);
+// The parser behind it. buf (len bytes and a NUL) is changed in place.
+bool mods_catalog_details_parse(char *buf, size_t len, ModsDetails *out, char *err, size_t err_size);
 
 // Linkle: the mods that make the hero a girl (model, dialogue, voice), offered as one section of the browser. Their
 // files are pinned, so they install with no lookup and whether or not the list's first page carries them.

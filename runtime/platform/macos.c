@@ -28,6 +28,7 @@
 #include "../platform.h"
 #include "posix_log.h"
 
+#include "../crash_detect.h"
 void rt_crash_explain(char *out, size_t n, const char *log_path);  // runtime/crash_explain.c
 
 static mach_timebase_info_data_t tb;
@@ -168,6 +169,7 @@ bool plat_exe_path(char *buf, size_t size) {
 }
 
 void plat_exec(char *const argv[]) {
+    crash_detect_clean_exit();  // (the new process keeps its own journal)
     if (argv) { execv(argv[0], argv); return; }
     char path[4096];
     if (plat_exe_path(path, sizeof path)) execv(path, *_NSGetArgv());
@@ -189,11 +191,13 @@ bool plat_module_name(uint64_t pc, char *out, size_t n) {
 
 // Fatal error: what happened in plain words (runtime/crash_explain.c) - an alert when running as the app (the
 // terminal shows the log otherwise). CFUserNotification: safe from any thread, no run loop needed.
+const char *plat_log_path(void) { return g_log_path; }
 void plat_fatal_notice(void) {
     char text[1600];
     rt_crash_explain(text, sizeof text, g_log_path);
-    if (!g_log_path[0]) return;
     fflush(stderr);
+    if (crash_detect_say(text)) return;  // (the helper process shows it: runtime/crash_helper.c)
+    if (!g_log_path[0]) return;
     CFStringRef msg = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
     CFUserNotificationDisplayAlert(0, kCFUserNotificationStopAlertLevel, NULL, NULL, NULL, CFSTR("SkywardRecomp"), msg,
                                    CFSTR("OK"), NULL, NULL, NULL);
@@ -237,6 +241,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     rt_fault_report(what, fa, pc, lr);
 }
 
+bool cpu_supports_v3(void) { return true; }  // (the x86-64 game code's AVX2 check, main.c: nothing to check on Apple Silicon)
+
 void plat_crash_handler_install(void) {
     stack_t ss = {.ss_sp = malloc(1 << 20), .ss_size = 1 << 20};
     sigaltstack(&ss, NULL);
@@ -256,9 +262,10 @@ void plat_crash_handler_install(void) {
 #include <sys/wait.h>
 extern char **environ;
 
-PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log) {
+PlatProc plat_spawn_in(const char *cwd, const char *const argv[], const char *log_path, bool append_log) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
+    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
     posix_spawn_file_actions_addopen(&fa, 1, log_path ? log_path : "/dev/null",
                                      O_WRONLY | O_CREAT | (append_log ? O_APPEND : O_TRUNC), 0644);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
@@ -271,6 +278,28 @@ PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_
     posix_spawnattr_destroy(&at);
     posix_spawn_file_actions_destroy(&fa);
     return rc ? 0 : (PlatProc)pid;
+}
+
+PlatProc plat_spawn_stdin(const char *const argv[], const char *log_path, bool append_log, const char *stdin_path) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, stdin_path, O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, log_path ? log_path : "/dev/null",
+                                     O_WRONLY | O_CREAT | (append_log ? O_APPEND : O_TRUNC), 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    pid_t pid;
+    int rc = posix_spawn(&pid, argv[0], &fa, &at, (char *const *)argv, environ);
+    posix_spawnattr_destroy(&at);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc ? 0 : (PlatProc)pid;
+}
+
+PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log) {
+    return plat_spawn_in(NULL, argv, log_path, append_log);
 }
 
 void plat_proc_kill(PlatProc p) {

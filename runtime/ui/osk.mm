@@ -6,8 +6,10 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <string>
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -27,12 +29,64 @@ static struct {
     int done, done_frame;            // 1 OK, -1 cancelled; when (a field gone by then never hears of it)
 } s;
 static std::atomic<bool> s_cancel_req{false};
+static bool s_cancelled_now;
 
+bool osk_is_open(void) { return s.open != 0; }
 void osk_cancel(void) { s_cancel_req = true; }
 
 bool ui_text_busy(void) {
     ImGuiContext *g = ImGui::GetCurrentContext();
     return s.open || (g && (g->IO.WantTextInput || g->WantTextInputNextFrame == 1));
+}
+
+bool ui_input_text_cancelled(void) { return s_cancelled_now; }
+
+// (test) LARECOMP_FIELD_FOCUS=<label>:<n>[:edit]: the n-th time field <label> is drawn it gets the nav cursor (a
+// controller's A - LARECOMP_HOST_INPUT sdlpad:east - then opens the keyboard); :edit starts typing in it instead.
+static int test_focus(const char *label) {
+    static const char *spec = getenv("LARECOMP_FIELD_FOCUS");
+    static int count;
+    if (!spec) return 0;
+    const char *c = strchr(spec, ':');
+    if (!c || strncmp(spec, label, (size_t)(c - spec)) || label[c - spec]) return 0;
+    if (++count != atoi(c + 1)) return 0;
+    return strstr(c + 1, ":edit") ? 2 : 1;
+}
+
+bool ui_input_text(const char *label, char *buf, size_t size, ImGuiInputTextFlags flags, const char *hint, const char *title) {
+    ImGuiContext &g = *GImGui;
+    int test = test_focus(label);
+    if (test == 2) ImGui::SetKeyboardFocusHere();
+    bool r = hint ? ImGui::InputTextWithHint(label, hint, buf, size, flags) : ImGui::InputText(label, buf, size, flags);
+    ImGuiID id = ImGui::GetItemID();
+    if (test == 1) { ImGui::FocusItem(); ImGui::SetNavCursorVisible(true); }
+    // (and in view for the screenshots for a few frames: the focus' own scroll misses on a NavFlattened page)
+    static ImGuiID in_view_id;
+    static int in_view;
+    if (test) in_view_id = id, in_view = 10;
+    if (in_view_id == id && in_view > 0 && in_view--) ImGui::SetScrollHereY(0.5f);
+    if (test) fprintf(stderr, "[osk] test: %s field %s\n", test == 2 ? "typing in" : "cursor on", label);
+    static std::string last;  // (test runs: what the field holds, as it changes)
+    const char *tf = getenv("LARECOMP_FIELD_FOCUS");
+    if (tf && !strncmp(tf, label, strlen(label)) && tf[strlen(label)] == ':' && last != buf) { last = buf; fprintf(stderr, "[osk] test: %s = \"%s\"%s\n", label, buf, g.ActiveId == id ? " (typing)" : ""); }
+    s_cancelled_now = false;
+    if (s.done && s.done_field == id && ImGui::GetFrameCount() - s.done_frame <= 1) {
+        if (s.done > 0) r = true;
+        else s_cancelled_now = true;
+        s.done = 0, s.done_field = 0;
+    }
+    // activated from the controller: A (ImGui's "activate", which leaves a text field alone), Y (its "input"), or a
+    // focus request (SetKeyboardFocusHere) while the controller drives the menu. A mouse click types directly.
+    bool by_nav = g.NavActivateId == id || (ImGui::IsItemActivated() && g.ActiveIdSource != ImGuiInputSource_Mouse);
+    if (by_nav && g.NavInputSource == ImGuiInputSource_Gamepad && !s.open && !(flags & ImGuiInputTextFlags_ReadOnly)) {
+        if (g.ActiveId == id) ImGui::ClearActiveID();
+        s.open = 1, s.appearing = true, s.done = 0;
+        s.field = id, s.buf = buf, s.size = size, s.flags = flags;
+        snprintf(s.text, sizeof s.text, "%s", buf);
+        snprintf(s.title, sizeof s.title, "%s", title ? title : hint ? hint : "Enter text");
+        r = false;
+    }
+    return r;
 }
 
 int osk_keys(char *text, size_t cap, int max_chars, bool appearing, float scale, ImFont *big, bool upper_first) {

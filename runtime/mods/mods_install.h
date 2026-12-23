@@ -47,6 +47,7 @@ typedef struct {
     int type;          // MODS_TYPE_*
     bool enabled;
     int health;        // MODS_HEALTH_*: checked against the disk when listed
+    bool code;         // carries exefs/main: the game's own code, patched (SKY-92); at most one of these is on
     int files_n;       // texture packs: listed files found on disk
     uint64_t bytes;    // texture packs: their total size
 } ModsInstalled;
@@ -72,7 +73,14 @@ bool mods_install_set_enabled(const char *root, const char *name, bool enabled, 
 // Uninstall. delete_files false (the default everywhere in the UI): the mod's files are kept under <root>/cache/removed
 // so they can be restored by hand, and its downloaded archive stays in cache/downloads. true: the files are deleted from
 // disk, and so is the archive.
+// Writes (or removes) <root>/extracted/codemods.txt for the code mod that is switched on: the game code library is then
+// built from its main, under an id of its own (runtime/codemods.h). Run after every install, switch and removal.
+void mods_code_sync(const char *root);
 bool mods_install_remove(const char *root, const char *name, bool delete_files, char *err, size_t err_size);
+// Appends where a catalog install's downloaded archive was kept (cache/downloads/mods/<source>-<file>) to a failure
+// reason, so the player can retry from file or send it in. For a refused layout only: an archive that won't unpack is
+// not kept.
+void mods_note_kept_archive(char *err, size_t err_size, int source_id, int file_id);
 // Removes what an interrupted install left: staging folders and half-copied <name>.installing folders. Run at startup.
 void mods_install_sweep(const char *root);
 

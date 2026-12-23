@@ -1,5 +1,5 @@
 // The temporal upscaler inputs (runtime/nvn/temporal.c): Halton jitter, phase count, LOD bias, and the camera jitter on a
-// copy of the scene UBO. No game files, no window. Build + run: tools/test_temporal.py.
+// copy of the scene UBO. No game files, no window. Build + run: builder/crates/repotests/tests/ctests.rs.
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "imgui.h"
@@ -14,10 +15,15 @@
 #include "osk.h"
 extern "C" {
 #include "../hle.h"  // LOG (the focus-check diagnostic)
+#include "../rt.h"        // rt_request_reboot (the restart bar)
+#include "../settings.h"  // settings_restart_needed, settings_save
 }
 
 static std::vector<ShellPage> g_pages[2];
 static char g_sel[2][32];
+static std::map<std::string, std::string> g_last[2];  // group -> the page of it shown last (the rail goes back there)
+
+static const char *group_of(const ShellPage &p) { return p.group ? p.group : p.label; }
 
 static int surface_index(unsigned surface) { return surface == SHELL_LAUNCHER ? 0 : 1; }
 
@@ -32,6 +38,8 @@ const ShellPage *shell_pages(unsigned surface, int *count) {
 void shell_select(unsigned surface, const char *id) {
     char *dst = g_sel[surface_index(surface)];
     snprintf(dst, 32, "%s", id ? id : "");
+    for (const ShellPage &p : g_pages[surface_index(surface)])
+        if (id && !strcmp(p.id, id)) g_last[surface_index(surface)][group_of(p)] = p.id;
 }
 
 const ShellPage *shell_current(unsigned surface) {
@@ -114,12 +122,25 @@ void sf_want_first(bool on) { s_req = on; }
 void sf_request_rail(void) { s_rail_req = true; }
 void sf_debug_forget(void) { s_dbg_forget = true; }
 
+// Stick ownership: a page calls sf_pad_claim_stick() every frame it wants the raw stick for its own widget (the
+// calibrate preview). The claim is valid for the current ImGui frame and the next one (so an event arriving between
+// frames still sees it). launcher_pad_event / menu.mm ask sf_pad_stick_claimed() before turning stick motion into
+// Dpad / LStick nav keys.
+static int s_pad_stick_claim_until;  // ImGui::GetFrameCount() <= this: claimed
+void sf_pad_claim_stick(void) { s_pad_stick_claim_until = ImGui::GetFrameCount() + 1; }
+bool sf_pad_stick_claimed(void) {
+    if (!ImGui::GetCurrentContext()) return false;  // before the first frame
+    return ImGui::GetFrameCount() <= s_pad_stick_claim_until;
+}
+
 // ------------------------------------------------------------------ search
 static char s_search[128];
 static bool s_search_active, s_took_back;
 void shell_search_clear(void) { s_search[0] = 0; }
 bool shell_took_back(void) { return s_took_back; }
 void shell_note_back(void) { s_took_back = true; }
+static int s_left_frame = -2;  // the last frame a page asked for Left (shell_page_takes_left)
+void shell_page_takes_left(void) { s_left_frame = ImGui::GetFrameCount(); }
 bool shell_search_match(const char *label, const char *desc) {
     if (!s_search[0]) return true;
     auto has = [](const char *hay, const char *needle) {
@@ -210,6 +231,26 @@ static void draw_icon(ImDrawList *dl, int icon, ImVec2 c, float r, ImU32 col) {
             }
         break;
     }
+    case SHELL_ICON_MOUSE:  // a mouse: body, the split between its buttons, the wheel
+        dl->AddRect(ImVec2(c.x - r * 0.55f, c.y - r * 0.95f), ImVec2(c.x + r * 0.55f, c.y + r * 0.95f), col, r * 0.5f, 0, t);
+        dl->AddLine(ImVec2(c.x, c.y - r * 0.95f), ImVec2(c.x, c.y - r * 0.15f), col, t);
+        dl->AddLine(ImVec2(c.x - r * 0.55f, c.y - r * 0.15f), ImVec2(c.x + r * 0.55f, c.y - r * 0.15f), col, t);
+        dl->AddCircleFilled(ImVec2(c.x, c.y - r * 0.5f), r * 0.12f, col);
+        break;
+    case SHELL_ICON_GYRO: {  // a turning ring with two arrowheads: rotation sensing
+        const float rr = r * 0.8f;
+        dl->PathArcTo(c, rr, -1.1f, 3.9f, 18);
+        dl->PathStroke(col, 0, t * 1.15f);
+        for (int k = 0; k < 2; k++) {
+            const float a = k ? 3.9f : -1.1f, cs = cosf(a), sn = sinf(a);
+            const ImVec2 tip(c.x + cs * rr, c.y + sn * rr), tan(-sn, cs);
+            dl->AddTriangleFilled(ImVec2(tip.x + tan.x * r * 0.42f, tip.y + tan.y * r * 0.42f),
+                                  ImVec2(tip.x + cs * r * 0.3f, tip.y + sn * r * 0.3f),
+                                  ImVec2(tip.x - cs * r * 0.3f, tip.y - sn * r * 0.3f), col);
+        }
+        dl->AddCircleFilled(c, r * 0.16f, col);
+        break;
+    }
     case SHELL_ICON_FX: {  // a sun: a ring with eight rays (a post-processing look)
         dl->AddCircle(c, r * 0.38f, col, 0, t);
         for (int i = 0; i < 8; i++) {
@@ -221,6 +262,9 @@ static void draw_icon(ImDrawList *dl, int icon, ImVec2 c, float r, ImU32 col) {
     }
 }
 
+void shell_icon(void *dl, int icon, float cx, float cy, float r, unsigned int col) {
+    draw_icon(static_cast<ImDrawList *>(dl), icon, ImVec2(cx, cy), r, col);
+}
 // One rail entry. Returns true when chosen.
 static bool rail_item(const ShellPage *p, bool selected, bool disabled, float scale, bool request_focus,
                       bool *focused_out) {
@@ -251,8 +295,133 @@ static bool rail_item(const ShellPage *p, bool selected, bool disabled, float sc
     return clicked;
 }
 
+// ------------------------------------------------------------------ groups
+static bool page_off(unsigned surface, const ShellPage &p) {
+    return (p.flags & SHELL_PAGE_NEEDS_GAME) && surface == SHELL_LAUNCHER;
+}
+// The first page of each group, in rail order
+static std::vector<const ShellPage *> group_heads(unsigned surface) {
+    std::vector<const ShellPage *> heads;
+    for (const ShellPage &p : g_pages[surface_index(surface)]) {
+        bool seen = false;
+        for (const ShellPage *h : heads) seen = seen || !strcmp(group_of(*h), group_of(p));
+        if (!seen) heads.push_back(&p);
+    }
+    return heads;
+}
+// The pages of cur's group, in order
+static std::vector<const ShellPage *> group_pages(unsigned surface, const char *group) {
+    std::vector<const ShellPage *> v;
+    for (const ShellPage &p : g_pages[surface_index(surface)])
+        if (!strcmp(group_of(p), group)) v.push_back(&p);
+    return v;
+}
+// A group's page to show: the one shown last, else its first usable one (NULL: all greyed out)
+static const ShellPage *group_entry(unsigned surface, const char *group) {
+    auto last = g_last[surface_index(surface)].find(group);
+    std::vector<const ShellPage *> v = group_pages(surface, group);
+    for (const ShellPage *p : v)
+        if (last != g_last[surface_index(surface)].end() && last->second == p->id && !page_off(surface, *p)) return p;
+    for (const ShellPage *p : v)
+        if (!page_off(surface, *p)) return p;
+    return NULL;
+}
+
+// The tabs of a group of more than one page, above the page: click one, or ZL / ZR (Z / C) for the one before / after.
+// Returns the page to draw (another one when a tab was chosen).
+static const ShellPage *group_tabs(unsigned surface, const ShellPage *cur, float scale, bool keys) {
+    std::vector<const ShellPage *> v = group_pages(surface, group_of(*cur));
+    if (v.size() < 2) return cur;
+    int at = 0;
+    for (int i = 0; i < (int)v.size(); i++)
+        if (v[i] == cur) at = i;
+    int step = !keys ? 0
+             : ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false) || ImGui::IsKeyPressed(ImGuiKey_C, false) ? 1
+             : ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false) || ImGui::IsKeyPressed(ImGuiKey_Z, false) ? -1 : 0;
+    int pick = -1;
+    for (int k = 1; step && k < (int)v.size(); k++) {
+        int i = (at + step * k + (int)v.size() * 2) % (int)v.size();
+        if (!page_off(surface, *v[i])) { pick = i; break; }
+    }
+    const ImGuiStyle &st = ImGui::GetStyle();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    const float h = ImGui::GetFontSize() * 1.6f, pad = 14 * scale, r = 3 * scale;
+    for (int i = 0; i < (int)v.size(); i++) {
+        if (i) ImGui::SameLine(0, 6 * scale);
+        const bool off = page_off(surface, *v[i]), sel = i == at;
+        const float w = ImGui::CalcTextSize(v[i]->label).x + pad * 2;
+        ImVec2 a = ImGui::GetCursorScreenPos();
+        ImGui::PushID(i);
+        ImGui::BeginDisabled(off);
+        if (ImGui::InvisibleButton("##grouptab", ImVec2(w, h)) && !sel) pick = i;  // (no nav stop: ZL / ZR are the keys)
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        const bool hot = ImGui::IsItemHovered();
+        if (sel) dl->AddRectFilled(a, ImVec2(a.x + w, a.y + h), PAL_WHITE_A(16), r);
+        else if (hot) dl->AddRectFilled(a, ImVec2(a.x + w, a.y + h), PAL_WHITE_A(10), r);
+        if (sel) dl->AddRectFilled(ImVec2(a.x, a.y + h - 2 * scale), ImVec2(a.x + w, a.y + h), PAL_ACCENT);
+        dl->AddText(ImVec2(a.x + pad, a.y + (h - ImGui::GetFontSize()) * 0.5f),
+                    off ? PAL_OFF : sel || hot ? PAL_TEXT : PAL_TEXT2, v[i]->label);
+    }
+    // The key hint is not a tab: smaller than the labels beside it, dimmer, and it says what the keys do, so it cannot
+    // be read as one more page in the row (it used to be a plain "ZL / ZR" at tab size, which looked like a tab).
+    const char *hint = "ZL / ZR switch tabs";
+    ImGui::SameLine(0, 14 * scale);
+    const float hint_h = ImGui::GetFontSize() * 0.78f;
+    const ImVec2 hint_at = ImGui::GetCursorScreenPos();
+    const ImVec2 hint_size(ImGui::CalcTextSize(hint).x * 0.78f, h);
+    ImGui::Dummy(hint_size);
+    dl->AddText(ImGui::GetFont(), hint_h, ImVec2(hint_at.x + 2 * scale, hint_at.y + (h - hint_h) * 0.5f), PAL_DIM, hint);
+    ImGui::Dummy(ImVec2(0, st.ItemSpacing.y));
+    if (pick < 0) return cur;
+    shell_select(surface, v[pick]->id);
+    return v[pick];
+}
+
+// The header's restart control (settings_restart_needed): what waits for a restart, and the button that does it. In
+// game the first press asks again, because the game restarts: progress since the last save is lost.
+extern "C" bool mods_restart_pending(void);      // runtime/mods/mods_manager.c
+extern "C" void mods_manager_clear_restart(void);
+
+static void restart_bar(unsigned surface, float right) {
+    char what[160];
+    int need = settings_restart_needed(what, sizeof what);
+    // Mods changed under a running game get the same restart prompt as a setting change (Language, ...). On the start
+    // screen there is nothing to restart: Play reads the mods as they are.
+    const bool mods_pending = surface == SHELL_IN_GAME && mods_restart_pending();
+    if (mods_pending) {
+        if (need == RESTART_NONE) need = RESTART_GAME;
+        size_t l = strlen(what);
+        if (l && l + 2 < sizeof what) { snprintf(what + l, sizeof what - l, ", "); l += 2; }
+        snprintf(what + l, sizeof what - l, "Mods");
+    }
+    static double armed = -1;
+    if (need == RESTART_NONE) { armed = -1; return; }
+    const bool in_game = surface == SHELL_IN_GAME;
+    const double now = ImGui::GetTime();
+    const bool confirm = in_game && armed >= 0 && now - armed < 4;
+    char text[224];
+    if (confirm) snprintf(text, sizeof text, "Progress since your last save will be lost.");
+    else snprintf(text, sizeof text, "Restart to apply: %s", what);
+    const char *label = confirm ? "Restart now##restart" : "Restart##restart";
+    const ImGuiStyle &st = ImGui::GetStyle();
+    float bw = ImGui::CalcTextSize(label, NULL, true).x + st.FramePadding.x * 2;
+    ImGui::SameLine(right - bw - ImGui::CalcTextSize(text).x - st.ItemSpacing.x * 2);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(PAL_WARN_V4, "%s", text);
+    ImGui::SameLine();
+    if (ImGui::Button(label)) {
+        if (in_game && !confirm) armed = now;
+        else {
+            armed = -1;
+            settings_save();
+            if (mods_pending) mods_manager_clear_restart();
+            rt_request_reboot(need == RESTART_APP ? RT_REBOOT_RELAUNCH : RT_REBOOT_GAME);
+        }
+    }
+}
+
 bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, unsigned chrome) {
-    std::vector<ShellPage> &pages = g_pages[surface_index(surface)];
     const ShellPage *cur = shell_current(surface);
     if (!cur) return false;
     bool back = false;
@@ -268,17 +437,20 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
     ImGuiIO &io = ImGui::GetIO();
     (void)io;
     bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();
-    // L / R (or Q / E) switch pages, skipping greyed-out ones
+    // L / R (or Q / E) switch rail entries (groups), skipping greyed-out ones; a group opens on its page shown last
     if (!popup && !typing) {
         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
                  : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1 : 0;
         if (step) {
-            int n = (int)pages.size(), at = (int)(cur - pages.data());
+            std::vector<const ShellPage *> heads = group_heads(surface);
+            int n = (int)heads.size(), at = 0;
+            for (int i = 0; i < n; i++)
+                if (!strcmp(group_of(*heads[i]), group_of(*cur))) at = i;
             for (int k = 1; k <= n; k++) {
-                const ShellPage &p = pages[(at + step * k + n * 2) % n];
-                if (!(p.flags & SHELL_PAGE_NEEDS_GAME) || surface != SHELL_LAUNCHER) {
-                    shell_select(surface, p.id);
-                    cur = &p;
+                const ShellPage *p = group_entry(surface, group_of(*heads[(at + step * k + n * 2) % n]));
+                if (p) {
+                    shell_select(surface, p->id);
+                    cur = p;
                     sf_request_rail();  // (as the old tab bar: the cursor stays on the rail, Down enters the page)
                     break;
                 }
@@ -286,10 +458,11 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
         }
     }
 
-    // header: the page's name, and close / back at the right
+    // header: the group's name (the rail entry), and close / back at the right
     ImGui::PushFont(font_big);
-    ImGui::TextColored(PAL_TEXT_V4, "%s", cur->label);
+    ImGui::TextColored(PAL_TEXT_V4, "%s", group_of(*cur));
     ImGui::PopFont();
+    restart_bar(surface, ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 40 * scale);
     if (chrome & (SHELL_CHROME_CLOSE | SHELL_CHROME_BACK)) {
         float bx = 32 * scale;
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bx);
@@ -326,19 +499,28 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
     if (page_changed) s_search[0] = 0;  // (a filter belongs to the page it was typed on)
     bool rail_take = s_rail_req || page_changed, rail_focused = false;
     s_rail_req = false;
-    for (size_t i = 0; i < pages.size(); i++) {
-        const ShellPage &p = pages[i];
-        bool disabled = (p.flags & SHELL_PAGE_NEEDS_GAME) && surface == SHELL_LAUNCHER;
+    // While the cursor is inside the page, ImGui's spatial pick must not land on the rail (Down from a row of small
+    // buttons took the rail entry beside it instead of the wide item below): Left, above, is the way back to it.
+    static bool page_focus;
+    const bool rail_off = page_focus && !rail_take;
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, rail_off);
+    for (const ShellPage *head : group_heads(surface)) {  // one entry per group
+        const char *g = group_of(*head);
+        const ShellPage *to = group_entry(surface, g);  // (NULL: every page of it greyed out)
+        ShellPage entry = *head;
+        entry.id = g, entry.label = g;
+        if (head->group_icon) entry.icon = head->group_icon;
         bool focused = false;
-        bool chosen = rail_item(&p, !strcmp(p.id, cur->id), disabled, scale, rail_take, &focused);
+        bool chosen = rail_item(&entry, !strcmp(g, group_of(*cur)), !to, scale, rail_take, &focused);
         rail_focused = rail_focused || focused;
-        if (chosen && !disabled) shell_select(surface, p.id), cur = &p, sf_request_rail();
+        if (chosen && to && strcmp(g, group_of(*cur))) shell_select(surface, to->id), cur = to, sf_request_rail();
     }
     // search: filters the option rows of the page (label and description)
     ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - ImGui::GetFrameHeight());
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputTextWithHint("##shell_search", "Search", s_search, sizeof s_search)) sf_want_first(true);
     s_search_active = ImGui::IsItemActive();
+    ImGui::PopItemFlag();
     ImGui::EndChild();
 
     bool down = !popup && !typing && (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown) ||
@@ -376,7 +558,7 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
     } else if (up && rows_page) {
         if (prev_row >= 0 && sf_nav_step(-1)) ImGui::NavMoveRequestCancel();
         else sf_request_rail();
-    } else if (left) {
+    } else if (left && s_left_frame != ImGui::GetFrameCount() - 1) {
         // A choice / slider row owns left (it steps its value), so the spatial move back exists wherever left is free.
         if (prev_row < 0 || !sf_row_horizontal(prev_row)) {
             ImGui::NavMoveRequestCancel();  // (never ImGui's spatial pick into the rail)
@@ -389,6 +571,7 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
     ImGuiWindowFlags page_flags = ImGuiWindowFlags_NavFlattened;
     if (rows_page) page_flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None, page_flags);
+    cur = group_tabs(surface, cur, scale, !popup && !typing);  // (before the page's first control takes the focus)
     sf_begin_frame();
     if (first_control) {  // (a page drawn with plain ImGui widgets)
         ImGui::SetKeyboardFocusHere();
@@ -397,6 +580,7 @@ bool shell_draw(unsigned surface, float scale, ImFont *font, ImFont *font_big, u
     sf_begin_page();  // (also for builders without opt_begin, e.g. the launcher's Saves page)
     cur->build(scale);
     if (s_search[0] && sf_rows() == 0) ImGui::TextColored(PAL_DIM_V4, "No matches for \"%s\".", s_search);
+    page_focus = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && ImGui::GetCurrentContext()->NavId;
     ImGui::EndChild();
 
     // LARECOMP_MENU_FOCUS_LOG=1 (test; tools/menu_focus_sweep.sh): every fresh Down / Up is checked against the rows

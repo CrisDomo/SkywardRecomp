@@ -3,7 +3,7 @@
 // vertex-stage guest buffers the shader reads and a digest of their first bytes; this module says whether a stable
 // family carries per-object data a motion pass could read like Longshot's dlss_actor (gpu/vk/dlss_actor.h: a skinned
 // draw's pose, this frame's and the frame before's) or whether only the camera's motion (motion_capture) is reachable.
-// tools/test_actor_census.py compiles this against tools/test_actor_census.c.
+// builder/crates/repotests/tests/ctests.rs compiles this against tools/test_actor_census.c.
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

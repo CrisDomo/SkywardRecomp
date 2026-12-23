@@ -1,0 +1,23 @@
+exit 0
+stdout Base game: base.nsp
+stdout Update: update.nsp
+stdout ExeFS extracted: main.npdm, main, sdk, rtld
+stdout   ExeFS 1.0.1: main, sdk, rtld match
+stdout Extracting the RomFS (needs about the image size in free space)
+stdout IVFC level 0: 1 blocks verified
+stdout IVFC level 1: 1 blocks verified
+stdout IVFC level 2: 1 blocks verified
+stdout IVFC level 3: 1 blocks verified
+stdout IVFC level 4: 1 blocks verified
+stdout IVFC level 5: 2 blocks verified
+stdout {"status": "pass", "file_count": 3, "size": 5280, "sha256": "d532f291c42d00659e92c6f14b363f7635eb1d3e34d6da93e018645e4fe31f79"}
+stdout OK: ExeFS and RomFS verified for Skyward Sword HD 1.0.1 (01002DA013484000)
+file 9b0ccee24ad83fb044b051a7cfced18abca727869e0edf2cbdc37d39a6a155f5 extracted/v101/exefs/main
+file 1b8117a999cfa13f81dad7f62a10cd9930aacfefa3f784f8cee131640c0c93bd extracted/v101/exefs/main.npdm
+file 618a5eaaf6ef20413869b2c88f443a2aea094b8f75b30837d56ce364117c5fd2 extracted/v101/exefs/rtld
+file a1749047187c7af796dac2eed0454c544303994e92000903ed8884e6aba63f23 extracted/v101/exefs/sdk
+file 01b01a835d72d1a798cec5d234da77d1f37538891613ea3cff6c4f7c9a1e1ce7 extracted/v101/extraction-manifest.json
+file dd9beeb044e9e90953ce46a152ec31e42ffac860d4818337db5b9ac4645068b4 extracted/v101/romfs/index.json
+file d532f291c42d00659e92c6f14b363f7635eb1d3e34d6da93e018645e4fe31f79 extracted/v101/romfs/romfs.bin
+data 296897aef6152be680ffbd3fa15b53c98d8f70830302e3907eae9b182dba5deb expected-v1.0.0.json
+data 7226c14f358b26ef954962a63be6f14f227a0c5fa0af8a1cc428081c05682ffe expected-v1.0.1.json

@@ -19,7 +19,12 @@ typedef struct __attribute__((aligned(16))) Cpu {
     void *thread;            // 312: runtime thread object
     uint64_t fpcr;           // 320: guest FPCR/FPSR (portable FP/SIMD lowering only; the asm path uses the host's)
     uint64_t fpsr;           // 328
-    uint8_t _pad[512 - 336];
+    // Exclusive-pair monitor (runtime/excl_ffi.c): where an ldxp loaded from and both words it read. In the padding,
+    // so the offsets above and the LLVM writer's %struct.Cpu layout stay as they are (a header-only edit: the build
+    // cache recompiles the C shim units and keeps every .ll unit's object).
+    uint64_t excl_pair_addr; // 336 (~0: no pair loaded)
+    uint64_t excl_val2;      // 344
+    uint8_t _pad[512 - 352];
     __uint128_t v[32];       // 512
 } Cpu;
 
@@ -28,13 +33,15 @@ _Static_assert(offsetof(Cpu, pc) == 264, "pc");
 _Static_assert(offsetof(Cpu, nzcv) == 272, "nzcv");
 _Static_assert(offsetof(Cpu, fpcr) == 320, "fpcr");
 _Static_assert(offsetof(Cpu, fpsr) == 328, "fpsr");
+_Static_assert(offsetof(Cpu, excl_pair_addr) == 336, "excl_pair_addr");
+_Static_assert(offsetof(Cpu, excl_val2) == 344, "excl_val2");
 _Static_assert(offsetof(Cpu, v) == 512, "v");
 
 typedef void (*GuestFn)(Cpu *);
 
 // ---- runtime services (runtime/*.c)
 void rt_dispatch(Cpu *c);                 // call function at c->pc
-// hook site (tools/patches.py HOOKS, runtime/hle/hooks.c): 0 = run the instruction, 1 = the hook did it all,
+// hook site (builder/crates/sem/src/patches.rs HOOKS, runtime/hle/hooks.c): 0 = run the instruction, 1 = the hook did it all,
 // 2.. = jump to the site's first.. target
 int rt_hook(Cpu *c, uint64_t site);
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc);

@@ -10,9 +10,26 @@
 #include "game_addresses.h"
 #include "platform.h"
 #include "rt.h"
+#include "settings.h"
+#include "crash_class.h"
 
 static char g_line[512];   // the first fatal line (FATAL message / "signal 11 accessing 0x10")
 static uint64_t g_pc;      // a crash's host pc (0: a FATAL)
+static uint64_t g_x[31];   // the crashing thread's guest registers (rt_crash_regs)
+void rt_crash_regs(const uint64_t *x) { memcpy(g_x, x, sizeof g_x); }
+const char *rt_crash_line(void) { return g_line[0] ? g_line : "fatal"; }
+
+// The Charged Skyward Strike cheat's constant over the top of a pointer (0x01200070064fb880: a player's crash in 0.9.0).
+// Nothing else makes such a value. Not looked for: pointers into the game's code, which every crash has (x30).
+static bool any_cheat_corrupted_pointer(void) {
+    for (int i = 0; i < 30; i++)
+        if (g_x[i] >> 48 == 0x0120 && (g_x[i] & 0xffffffffffffull) >= GUEST_LO && (g_x[i] & 0xffffffffffffull) < GUEST_HI) return true;
+    return false;
+}
+static bool ram_cheats_on(void) {
+    return g_settings.cheat_hearts || g_settings.cheat_rupees || g_settings.cheat_stamina || g_settings.cheat_loftwing ||
+           g_settings.cheat_skyward_strike || g_settings.cheat_moonjump;
+}
 int rt_romfs_files = -1;   // the game's own RomFS files (runtime/services/fs.c; -1: not read yet)
 uint64_t rt_romfs_bytes;   // their sizes summed (issue #391: one damaged file, every file there)
 int rt_romfs_missing;      // the game's files not found by name and size (#391: a renamed file keeps count and bytes)
@@ -64,56 +81,82 @@ void rt_crash_explain(char *out, size_t n, const char *log_path) {
                                       "Your progress up to your last save or autosave is safe.";
     char head[160], what[400];
     int romfs_want = game_romfs_files(game_version());  // (0: unknown, the count says nothing)
-    if (romfs_want && rt_romfs_files >= 0 && rt_romfs_files < romfs_want) {
+    const int pc_in_game = g_pc && rt_host_fn_name(g_pc, NULL);
+    const int cls = crash_classify(g_line, pc_in_game, in_gpu_driver(g_pc), rt_romfs_files, romfs_want, rt_romfs_missing,
+                                   rt_romfs_bytes, romfs_want ? game_romfs_bytes(game_version()) : 0, ram_cheats_on(),
+                                   any_cheat_corrupted_pointer());
+    switch (cls) {
+    case CRASH_ROMFS_INCOMPLETE:
         snprintf(head, sizeof head, "Your game files are incomplete");
         snprintf(what, sizeof what, "SkywardRecomp found %d of the game's %d files, and the game stopped when it needed "
                  "one that's missing. Copy your game files again so none are missing, then set them up again on the "
                  "start screen (Game Files).", rt_romfs_files, romfs_want);
-    } else if (has("doesn't fit its language")) {
+        break;
+    case CRASH_TEXT_CHANGED:
         snprintf(head, sizeof head, "Your game files' text has been changed");
         snprintf(what, sizeof what, "The game's text for this language comes from another language (a translation "
                  "patch), and the game stopped at a question it can't show that way. Set up unmodified game files on "
                  "the start screen (Game Files). To play in another language, pick it in Settings (Language).");
-    } else if (has("built for another version")) {
+        break;
+    case CRASH_BUILT_FOR_OTHER:
         snprintf(head, sizeof head, "The game code was built for other game files or another version of SkywardRecomp");
         snprintf(what, sizeof what, "Start SkywardRecomp again: the start screen rebuilds the game code for these game "
                  "files by itself.");
-    } else if (has("unsupported version of the game")) {
+        break;
+    case CRASH_WRONG_VERSION:
         snprintf(head, sizeof head, "Wrong version of the game");
         snprintf(what, sizeof what, "SkywardRecomp needs version 1.0.0 of the game, or 1.0.1 with its update. Set up those game "
                  "files on the start screen (Game Files).");
-    } else if (has("no font for the game's text")) {
+        break;
+    case CRASH_NO_FONT:
         snprintf(head, sizeof head, "No font for the game's text");
         snprintf(what, sizeof what, "Import the Switch fonts in Settings (Game font), or reinstall SkywardRecomp - it "
                  "comes with a font of its own.");
-    } else if (romfs_want && rt_romfs_files >= romfs_want &&
-               (rt_romfs_missing > 0 ||
-                (game_romfs_bytes(game_version()) && rt_romfs_bytes != game_romfs_bytes(game_version())))) {
+        break;
+    case CRASH_ROMFS_DAMAGED:
         snprintf(head, sizeof head, "Your game files are damaged or changed");
         snprintf(what, sizeof what, "All of the game's files are there, but some don't match the game, and the game "
                  "stopped when it needed one of them. Copy your game files again, then set them up again on the start "
                  "screen (Game Files).");
-    } else if (has("get_terminate") || has("uncaught C++ exception")) {  // (the game threw: recompiled code can't
-                                                                         // unwind; runtime/hle/warp.c rt_cxa_throw)
+        break;
+    case CRASH_GAME_EXCEPTION:
         snprintf(head, sizeof head, "The game ran into an error it couldn't recover from");
         snprintf(what, sizeof what, "This is a bug in SkywardRecomp, not a problem with your game files or PC. %s", report);
-    } else if (in_gpu_driver(g_pc)) {
+        break;
+    case CRASH_GPU_DRIVER:
         snprintf(head, sizeof head, "Your graphics driver crashed");
         snprintf(what, sizeof what, "Update your graphics driver (NVIDIA, AMD or Intel) and try again. If it keeps "
                  "happening, please report it with the log file below.");
-    } else if (has("VK_") || has("Vulkan")) {
+        break;
+    case CRASH_VULKAN:
         snprintf(head, sizeof head, "Graphics driver error");
         snprintf(what, sizeof what, "SkywardRecomp needs a graphics driver with Vulkan 1.3: install the latest driver for "
                  "your GPU (NVIDIA, AMD or Intel). If it keeps happening, please report it with the log file below.");
-    } else if (has("out of memory") || has("cannot allocate") || has("alloc failed")) {
+        break;
+    case CRASH_OUT_OF_MEMORY:
         snprintf(head, sizeof head, "Out of memory");
         snprintf(what, sizeof what, "Close other programs and try again.");
-    } else if (g_pc && rt_host_fn_name(g_pc, NULL)) {
+        break;
+    case CRASH_CHEAT_CORRUPTED:
+        snprintf(head, sizeof head, "A cheat corrupted the game's memory");
+        snprintf(what, sizeof what, "A RAM cheat wrote over a pointer in the game's memory, and the game stopped when it "
+                 "used it. Turn off the RAM cheats (Cheats page: infinite hearts, rupees, stamina, Loftwing charges, "
+                 "Charged Skyward Strike, Moonjump), start the game again and load your last save. If it still happens "
+                 "with cheats off, please report it as a GitHub issue and attach the log file below.");
+        break;
+    case CRASH_GAME:
         snprintf(head, sizeof head, "The game crashed");
-        snprintf(what, sizeof what, "This is a bug in SkywardRecomp, not a problem with your game files or PC. %s", report);
-    } else {
+        if (ram_cheats_on())
+            snprintf(what, sizeof what, "This is a bug in SkywardRecomp, not a problem with your game files or PC. RAM "
+                     "cheats were on: some can corrupt the game's memory, so turn them off and load your last save if it "
+                     "happens again. %s", report);
+        else
+            snprintf(what, sizeof what, "This is a bug in SkywardRecomp, not a problem with your game files or PC. %s", report);
+        break;
+    default:
         snprintf(head, sizeof head, "SkywardRecomp stopped because of an error");
         snprintf(what, sizeof what, "%s", report);
+        break;
     }
     fprintf(stderr, "[crash] %s\n", head);
     if (log_path && *log_path) snprintf(out, n, "%s\n\n%s\n\nLog file:\n%s", head, what, log_path);

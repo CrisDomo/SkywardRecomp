@@ -7,7 +7,7 @@
 // last run died inside NGX, and keeps NGX off, instead of crashing the same way on every start.
 //
 // The note names what the crash happened under (NGX's identity: the driver's core). A different identity - a driver update -
-// is a different NGX: it is tried again. Header-only C with no game or Vulkan types (tools/test_dlss_guard.py runs it).
+// is a different NGX: it is tried again. Header-only C with no game or Vulkan types (builder/crates/repotests/tests/ctests.rs runs it).
 // Every file operation fails open: a data folder that cannot be written leaves NGX unguarded, never blocked.
 
 #include <stdbool.h>

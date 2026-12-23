@@ -18,11 +18,11 @@ agent instructions live in global harness config outside the repo:
 ## Classification of in-repo docs
 
 - **Restates code/types → deleted:** `TASKS.md` (stale snapshot), landed superpowers plans/specs (claims now in
-  code/tests/commits). Kept: the launcher design spec cited by `palette.h`/`test_ui_palette.py`, and the still-open
+  code/tests/commits). Kept: the launcher design spec cited by `palette.h`/`builder/crates/repotests/tests/text_checks2.rs`, and the still-open
   120 fps measurement plan. `ss-reference/README-mac-port.md` restates another codebase (its `COPIES-*.md`
   provenance stays: license-relevant).
-- **Mechanically enforceable → converted:** build commands named in docs → `tools/test_docs_build.py`;
-  constitution stack rules → `tools/test_stack.py`; hook existence was already `tools/test_docs_hooks.py`.
+- **Mechanically enforceable → converted:** build commands named in docs → `builder/crates/repotests/tests/text_checks.rs`;
+  constitution stack rules → `builder/crates/repotests/tests/text_checks.rs`; hook existence was already `builder/crates/repotests/tests/text_checks.rs`.
 - **Irreducible judgment → kept:** `architecture.md`, `save-format.md`, `vulkan-gpu-defaults.md`,
   `reshade-raytracing.md`, `rumble.md`, `saves.md`.
 
@@ -33,7 +33,7 @@ Rule, registered before running: *drop the larger text set unless its median bea
 Task: fix the DLSS reason mapping at `e9353341` (parent of `f5646332`). Conditions differed only in root
 `AGENTS.md`: A full current global + constitution (13,621 B), B constitution only (6,669 B), C minimal (227 B).
 3 fresh replicates per condition, identical prompt; diffs graded blind by a separate reviewer (5 criteria × 10)
-plus automated probes (their own `test_gpu_caps.py`; a behavior probe against the base public API).
+plus automated probes (their own `builder/crates/repotests/tests/source_rules.rs`; a behavior probe against the base public API).
 
 | Condition | Judge totals /50 | Median | Own test | Behavior probe |
 |---|---|---|---|---|

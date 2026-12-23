@@ -1,7 +1,9 @@
 // Staging -> installed mod mapper. A mod is an Eden/yuzu pack at <data>/load/01002DA013484000/<name>/romfs (texture packs go to <data>/textures); this file
 // only places files there, records what it placed in a manifest, and can undo or disable that placement.
 #include "mods_install.h"
+#include "linkle_repair.h"  // install-time character model repair (no-op for a sound mod)
 
+#include "../codemods.h"
 #include "../nvn/texpack_packs.h"  // png_dims: the VRAM estimate reads IHDRs, never decodes
 #include "platform.h"
 
@@ -22,6 +24,8 @@
 
 static bool is_file(const char *p);
 static bool is_dir(const char *p);
+static bool has_code(const char *root, const ModsInstalled *m);
+static bool code_exefs_dir(const char *root, const char *name, char *out, size_t n);
 bool mods_order_move(const char *root, const char *name, int dir);
 
 #define MOD_LOAD_DIR "load/01002DA013484000"
@@ -609,6 +613,8 @@ static int health_of(const char *root, const ModsInstalled *m) {
             mod_dir(root, m->name, off, romfs, sizeof romfs);
             strncat(romfs, "/romfs", sizeof romfs - strlen(romfs) - 1);
             if (has_any_file(romfs, 0)) return MODS_HEALTH_OK;
+            char exefs_dir[P];
+            if (code_exefs_dir(root, m->name, exefs_dir, sizeof exefs_dir)) return MODS_HEALTH_OK;  // (a code mod with no romfs)
         }
         return MODS_HEALTH_MISSING;
     }
@@ -687,7 +693,10 @@ bool mods_installed_load(const char *root, ModsInstalledList *out) {
         closedir(md);
     }
     if (out->n > 1) qsort(out->items, (size_t)out->n, sizeof *out->items, by_name);
-    for (int i = 0; i < out->n; i++) out->items[i].health = health_of(root, &out->items[i]);
+    for (int i = 0; i < out->n; i++) {
+        out->items[i].health = health_of(root, &out->items[i]);
+        out->items[i].code = has_code(root, &out->items[i]);
+    }
     return true;
 }
 
@@ -837,6 +846,159 @@ static bool install_textures(const char *root, ModsInstalled *m, const Names *na
     return ok;
 }
 
+// ---- code mods (SKY-92, SKY-90): game code in a mod's exefs/ (a patched main, a patched sdk, a module of its own)
+// The modules a mod's exefs/ may carry: main, sdk, and one subsdkN (N 2..9) of its own.
+static bool exefs_module_ok(const char *name) {
+    int n = codemods_subsdk_index(name);
+    return !strcmp(name, "main") || !strcmp(name, "sdk") || n >= 2;
+}
+
+// A mod's exefs folder (on or off), if it carries any module.
+static bool code_exefs_dir(const char *root, const char *name, char *out, size_t n) {
+    for (int off = 0; off < 2; off++) {
+        char dir[P];
+        mod_dir(root, name, off, dir, sizeof dir);
+        strncat(dir, "/exefs", sizeof dir - strlen(dir) - 1);
+        DIR *d = opendir(dir);
+        bool any = false;
+        struct dirent *e;
+        while (d && !any && (e = readdir(d))) any = exefs_module_ok(e->d_name);
+        if (d) closedir(d);
+        if (any) {
+            snprintf(out, n, "%s", dir);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_code(const char *root, const ModsInstalled *m) {
+    char p[P];
+    return m->type == MODS_TYPE_ROMFS && code_exefs_dir(root, m->name, p, sizeof p);
+}
+
+// The name of another mod that is on and carries game code (two can't both replace it); false when none.
+static bool other_code_mod(const char *root, const char *self, char *out, size_t n) {
+    ModsInstalledList list = {0};
+    bool found = false;
+    mods_installed_load(root, &list);
+    for (int i = 0; !found && i < list.n; i++)
+        if (list.items[i].code && list.items[i].enabled && strcmp(list.items[i].name, self))
+            snprintf(out, n, "%s", list.items[i].title), found = true;
+    mods_installed_free(&list);
+    return found;
+}
+
+static bool nso_build_id(const char *path, unsigned char id[0x20]) {
+    unsigned char h[0x60];
+    FILE *f = fopen(path, "rb");
+    bool ok = f && fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "NSO0", 4);
+    if (f) fclose(f);
+    if (ok) memcpy(id, h + 0x40, 0x20);
+    return ok;
+}
+
+// What an exefs/ folder may hold: the game's main and sdk patched, and one module of its own (subsdkN, N 2..9). Each must be
+// an NSO; a main or sdk must be of the same game build as the installed game. rtld, subsdk0 / subsdk1 (the game's own) and a
+// second module of its own are refused.
+static bool check_exefs(const char *root, const char *exefs, char *err, size_t err_size) {
+    DIR *d = opendir(exefs);
+    char names[16][32];
+    int n = 0, extra = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        if (!strcmp(e->d_name, "rtld") || !strcmp(e->d_name, "subsdk0") || !strcmp(e->d_name, "subsdk1")) {
+            if (err && err_size) snprintf(err, err_size, "this mod replaces the game's %s; SkywardRecomp can't use that", e->d_name);
+            closedir(d);
+            return false;
+        }
+        if (!exefs_module_ok(e->d_name) || n >= 16) continue;  // (main.npdm and the like: not needed, ignored)
+        snprintf(names[n++], sizeof names[0], "%s", e->d_name);
+        if (codemods_subsdk_index(e->d_name) >= 2 && ++extra > 1) {
+            if (err && err_size) snprintf(err, err_size, "this mod adds more than one code module; SkywardRecomp can load one");
+            closedir(d);
+            return false;
+        }
+    }
+    if (d) closedir(d);
+    if (!n) {
+        if (err && err_size) snprintf(err, err_size, "this mod's exefs has no game code SkywardRecomp can use (no main, sdk or subsdk)");
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        char path[P], game[P];
+        unsigned char a[0x20], b[0x20];
+        snprintf(path, sizeof path, "%s/%s", exefs, names[i]);
+        if (!nso_build_id(path, a)) {
+            if (err && err_size) snprintf(err, err_size, "this mod's %s isn't game code SkywardRecomp can use (not an NSO)", names[i]);
+            return false;
+        }
+        if (codemods_subsdk_index(names[i]) >= 2) continue;  // (a module of its own: nothing of the game's to compare with)
+        snprintf(game, sizeof game, "%s/extracted/exefs/%s", root, names[i]);
+        if (nso_build_id(game, b) && memcmp(a, b, sizeof a)) {  // (no game set up yet: nothing to compare with)
+            if (err && err_size) snprintf(err, err_size, "this mod's %s is for another game version than yours", names[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+void mods_code_sync(const char *root) {
+    char gd[P], file[P], tmp[P];
+    snprintf(gd, sizeof gd, "%s/extracted", root);
+    if (!is_dir(gd)) return;  // (no game set up: there is no library to build)
+    snprintf(file, sizeof file, "%s/" CODEMODS_FILE, gd);
+    snprintf(tmp, sizeof tmp, "%s.tmp", file);
+    ModsInstalledList list = {0};
+    char dir[P] = "";
+    mods_installed_load(root, &list);
+    for (int i = 0; i < list.n && !dir[0]; i++) {
+        if (!list.items[i].code || !list.items[i].enabled) continue;
+        char d[P];
+        mod_dir(root, list.items[i].name, 0, d, sizeof d);
+        strncat(d, "/exefs", sizeof d - strlen(d) - 1);
+        if (is_dir(d)) snprintf(dir, sizeof dir, "%s", d);
+    }
+    mods_installed_free(&list);
+    CodeMods cm;
+    memset(&cm, 0, sizeof cm);
+    if (dir[0]) {
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            char p[P];
+            snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+            if (!is_file(p) || !exefs_module_ok(e->d_name)) continue;
+            if (!strcmp(e->d_name, "main")) snprintf(cm.main_path, sizeof cm.main_path, "%s", p);
+            else if (!strcmp(e->d_name, "sdk")) snprintf(cm.sdk_path, sizeof cm.sdk_path, "%s", p);
+            else snprintf(cm.mod_name, sizeof cm.mod_name, "%s", e->d_name), snprintf(cm.mod_path, sizeof cm.mod_path, "%s", p);
+        }
+        if (d) closedir(d);
+    }
+    // the module of its own goes where the patched main expects it (the real loader's layout, runtime/codemods.h)
+    if (cm.mod_name[0] && !codemods_module_base(gd, cm.main_path, cm.mod_name, &cm.mod_base)) cm.mod_name[0] = 0;
+    CodeHash h;
+    codehash_init(&h);
+    bool ok = cm.main_path[0] || cm.sdk_path[0] || cm.mod_name[0];
+    if (ok && cm.main_path[0]) codehash_text(&h, "main"), ok = codehash_file(&h, cm.main_path);
+    if (ok && cm.sdk_path[0]) codehash_text(&h, "sdk"), ok = codehash_file(&h, cm.sdk_path);
+    if (ok && cm.mod_name[0]) codehash_text(&h, cm.mod_name), ok = codehash_file(&h, cm.mod_path);
+    if (!ok) {
+        remove(file);  // the game's own code
+        return;
+    }
+    codehash_hex(&h, cm.key);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    fprintf(f, "LASCODE2\nkey %s\n", cm.key);
+    if (cm.main_path[0]) fprintf(f, "main %s\n", cm.main_path);
+    if (cm.sdk_path[0]) fprintf(f, "sdk %s\n", cm.sdk_path);
+    if (cm.mod_name[0]) fprintf(f, "module %s %llx %s\n", cm.mod_name, (unsigned long long)cm.mod_base, cm.mod_path);
+    if (fclose(f) == 0) rename(tmp, file);
+    else remove(tmp);
+}
+
 bool mods_install_from_staging(const char *root, const char *staging, const char *title, int source_id, int file_id,
                                int replace, char *err, size_t err_size) {
     if (err && err_size) err[0] = 0;
@@ -858,15 +1020,20 @@ bool mods_install_from_staging(const char *root, const char *staging, const char
     char mpath[P];
     snprintf(mpath, sizeof mpath, "%s/mods/manifests/%s.txt", root, m.name);
 
-    char src[P];
+    char src[P], exefs[P];
     bool is_romfs = romfs_source(staging, src, sizeof src);
+    bool has_exefs = find_named_dir(staging, "exefs", 0, exefs, sizeof exefs);
     Names names = {0};
-    if (!is_romfs) {
-        char exefs[P];
-        if (find_named_dir(staging, "exefs", 0, exefs, sizeof exefs)) {
-            if (err && err_size) snprintf(err, err_size, "this mod patches game code (exefs); SkywardRecomp can't apply those");
+    if (has_exefs) {  // a mod with game code (SKY-92): checked first, and only one can be on
+        char other[160];
+        if (!check_exefs(root, exefs, err, err_size)) return false;
+        if (other_code_mod(root, m.name, other, sizeof other)) {
+            if (err && err_size)
+                snprintf(err, err_size, "%s already replaces the game's code: switch it off or remove it first", other);
             return false;
         }
+    }
+    if (!is_romfs && !has_exefs) {
         if (!collect_textures(staging, &names, 0)) {
             names_free(&names);
             if (err && err_size) snprintf(err, err_size, "this mod isn't a romfs mod or a texture pack");
@@ -892,7 +1059,7 @@ bool mods_install_from_staging(const char *root, const char *staging, const char
         bool loaded = load_one(mpath, &old, &legacy) && old.n == 1;
         if (loaded) migrate_inline_files(root, old.items[0].name, legacy);
         free(legacy);
-        int staged_type = is_romfs ? MODS_TYPE_ROMFS : MODS_TYPE_TEXTURES;
+        int staged_type = is_romfs || has_exefs ? MODS_TYPE_ROMFS : MODS_TYPE_TEXTURES;
         // Replace is the pack update path only; a romfs mod still refuses a second install under the same name.
         if (!loaded || !replace || staged_type == MODS_TYPE_ROMFS || old.items[0].type != staged_type) {
             mods_installed_free(&old);
@@ -909,7 +1076,7 @@ bool mods_install_from_staging(const char *root, const char *staging, const char
     char target[P];
     uint64_t total = 0;
     int files = 0;
-    if (is_romfs) {
+    if (is_romfs || has_exefs) {
         m.type = MODS_TYPE_ROMFS;
         // Copy into <name>.installing and rename it into place: the mod's folder appears whole or not at all.
         char parent[P], tmp[P];
@@ -917,14 +1084,28 @@ bool mods_install_from_staging(const char *root, const char *staging, const char
         snprintf(tmp, sizeof tmp, "%s.installing", parent);
         plat_remove_tree(tmp);
         snprintf(target, sizeof target, "%s/romfs", tmp);
-        if (!has_any_file(src, 0)) {
-            if (err && err_size) snprintf(err, err_size, "this mod has no files in it (its real files may be a separate download)");
-            return false;
+        if (is_romfs) {  // (a mod that is only game code has no romfs)
+            if (!has_any_file(src, 0)) {
+                if (err && err_size) snprintf(err, err_size, "this mod has no files in it (its real files may be a separate download)");
+                return false;
+            }
+            if (!copy_tree(src, target, &total, &files, 0, err, err_size) || !files) {
+                plat_remove_tree(tmp);
+                if (err && err_size && !err[0]) snprintf(err, err_size, "this mod has no files the launcher can use");
+                return false;
+            }
         }
-        if (!copy_tree(src, target, &total, &files, 0, err, err_size) || !files) {
-            plat_remove_tree(tmp);
-            if (err && err_size && !err[0]) snprintf(err, err_size, "this mod has no files the launcher can use");
-            return false;
+        if (has_exefs) {  // the patched main, beside the romfs
+            char ex[P];
+            snprintf(ex, sizeof ex, "%s/exefs", tmp);
+            int ex_files = 0;
+            uint64_t ex_bytes = 0;
+            if (!copy_tree(exefs, ex, &ex_bytes, &ex_files, 0, err, err_size) || !ex_files) {
+                plat_remove_tree(tmp);
+                if (err && err_size && !err[0]) snprintf(err, err_size, "the mod's game code couldn't be copied");
+                return false;
+            }
+            total += ex_bytes, files += ex_files;
         }
         plat_remove_tree(parent);  // an orphan folder of the same name (no record) gives way
         if (rename(tmp, parent)) {
@@ -938,6 +1119,16 @@ bool mods_install_from_staging(const char *root, const char *staging, const char
             return false;
         }
         mods_order_move(root, m.name, -2);  // the mod just installed wins over older ones, as a player expects
+        {  // character mods (Linkle, Pipit) ship vertex layouts the game draws wrong or not at all; repair in place so a
+           // download lands fixed. Signature-gated and idempotent: anything else is left untouched,
+           // and a repair failure never fails the install (the audit still flags the broken mod).
+            for (int unpacked = 0; unpacked < 2; unpacked++) {
+                char arp[P];
+                if (mods_find_file(parent, unpacked ? "romfs/Object/NX/ObjectPack.arc" : "romfs/Object/NX/ObjectPack.arc.LZ", arp, sizeof arp) &&
+                    mods_linkle_repair_file(arp) > 0) fprintf(stderr, "[mods] repaired character model layouts in %s\n", m.name);
+            }
+        }
+        if (has_exefs) mods_code_sync(root);  // (the game code library is now another one: SKY-92)
         if (source_id) {  // variants of one mod (the Linkle models) land in separate folders but share romfs paths:
                           // switch the other enabled copies off so only the new variant loads
             ModsInstalledList list = {0};
@@ -1052,6 +1243,14 @@ bool mods_install_set_enabled(const char *root, const char *name, bool enabled, 
     if (m.enabled == enabled) return true;
     bool ok;
     int why = 0;
+    bool code = has_code(root, &m);
+    if (enabled && code) {  // only one mod can replace the game's code
+        char other[160];
+        if (other_code_mod(root, m.name, other, sizeof other)) {
+            if (err && err_size) snprintf(err, err_size, "%s already replaces the game's code: switch it off first", other);
+            return false;
+        }
+    }
     if (m.type == MODS_TYPE_ROMFS) {
         char on[P], off[P];
         mod_dir(root, m.name, 0, on, sizeof on);
@@ -1086,6 +1285,7 @@ bool mods_install_set_enabled(const char *root, const char *name, bool enabled, 
         return false;
     }
     if (enabled && m.type == MODS_TYPE_ROMFS) mods_order_move(root, m.name, -2);  // turned on last: wins
+    if (code) mods_code_sync(root);
     return true;
 }
 
@@ -1107,6 +1307,13 @@ static void remove_archive(const char *root, const ModsInstalled *m) {
     char dir[P];
     snprintf(dir, sizeof dir, "%s/cache/downloads/mods/%d-%d", root, m->source_id, m->file_id);
     plat_remove_tree(dir);
+}
+
+void mods_note_kept_archive(char *err, size_t err_size, int source_id, int file_id) {
+    if (!err || !err_size || source_id <= 0) return;
+    size_t l = strlen(err);
+    if (l >= err_size) return;
+    snprintf(err + l, err_size - l, " (the download is kept in cache/downloads/mods/%d-%d)", source_id, file_id);
 }
 
 bool mods_install_remove(const char *root, const char *name, bool delete_files, char *err, size_t err_size) {
@@ -1152,6 +1359,7 @@ bool mods_install_remove(const char *root, const char *name, bool delete_files, 
     }
     remove_file_list(root, m.name);
     if (delete_files) remove_archive(root, &m);
+    mods_code_sync(root);  // (a removed code mod: the game's own main again)
     return true;
 }
 
@@ -1173,6 +1381,14 @@ static void count_pair(ModsConflicts *c, const char *winner, const char *loser) 
     snprintf(pr->winner, sizeof pr->winner, "%s", winner);
     snprintf(pr->loser, sizeof pr->loser, "%s", loser);
     pr->files = 1;
+}
+
+// One file to the game: an archive packed ("x.arc.LZ") by one mod and unpacked ("x.arc") by another is the same one.
+static bool same_file(const char *a, const char *b) {
+    size_t n = strlen(a), m = strlen(b);
+    if (n > 3 && !strcmp(a + n - 3, ".LZ")) n -= 3;
+    if (m > 3 && !strcmp(b + m - 3, ".LZ")) m -= 3;
+    return n == m && !strncasecmp(a, b, n);  // (any letter case: linkle_repair.h mods_find_file)
 }
 
 bool mods_conflicts(const char *root, ModsConflicts *out) {
@@ -1219,7 +1435,7 @@ bool mods_conflicts(const char *root, ModsConflicts *out) {
             if (!*path) continue;
             int owner = -1;
             for (int q = 0; q < out->paths_n; q++)
-                if (!strcmp(out->paths[q].path, path)) { owner = q; break; }
+                if (same_file(out->paths[q].path, path)) { owner = q; break; }
             if (owner < 0) {
                 if (out->paths_n < 64) {
                     ModsConflictPath *pp = &out->paths[out->paths_n];

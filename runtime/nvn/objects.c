@@ -854,15 +854,40 @@ NVN(nvnWindowSetPresentInterval) {  // (the game's 60 / 30 fps mode: 1 / 2; LARE
 }
 NVN(nvnWindowSetCrop) { int *cr = WIN->crop; cr[0] = (int)A(1); cr[1] = (int)A(2); cr[2] = (int)A(3); cr[3] = (int)A(4); }
 NVN(nvnWindowGetCrop) { memcpy(AP(1), WIN->crop, 16); }
+// The Switch hands a window texture out again only once the frame that last showed it is done: its texture-available
+// sync signals when the display let it go. That is the only thing that holds the game back from the GPU - SS HD never
+// waits on a fence for its frames (its SyncWait counters stay empty, the pacer's gpu wait reads 0) - and it reuses its
+// per-frame data (vertices, light lists) on that promise. The acquire used to be ready at once, so with the render
+// thread, the recorder and three frame slots the GPU could fall ~3 frames behind: when it was the bottleneck (Internal
+// resolution 3x / 4x) the game rewrote data the GPU was still drawing from - white noise and torn geometry that came
+// and went with the camera, gone with LARECOMP_SYNC_SUBMIT=1 and not with GPU overlap off. Now the acquire of texture
+// i waits for the GPU to finish the frame that last presented i: with 3 textures the GPU stays at most 2 frames behind,
+// as on the Switch. A GPU that keeps up never waits here. LARECOMP_WINDOW_WAIT=0: the old ready-at-once acquire.
+static void window_texture_ready(NvnWindow *w, int i) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_WINDOW_WAIT"); on = !e || atoi(e) != 0; }
+    if (!on || i < 0 || i >= 8 || !w->shown[i]) return;
+    uint64_t q = w->shown[i];
+    w->shown[i] = 0;
+    uint64_t t0 = plat_now_ns();
+    rq_watch("window texture acquire: its last frame on the GPU", q);
+    uint64_t seq = rq_on() ? rq_wait_item(q) : q;  // (the present's item translated: the submission it ended with)
+    renderer_wait_gpu(seq);
+    rq_watch(NULL, 0);
+    g_gpu_wait_ns += plat_now_ns() - t0;  // (as SyncWait's: a frame the GPU holds back is a slow frame to the pacer)
+}
+
 NVN(nvnWindowAcquireTexture) {
     NvnWindow *w = WIN;
     if (A(1)) sync_of(A(1))->signaled = 1;
+    window_texture_ready(w, w->next);
     *(int32_t *)AP(2) = w->next;
     w->next = (w->next + 1) % (w->active ? w->active : 1);
     RET(0);  // NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS
 }
 NVN(nvnQueueAcquireTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
+    window_texture_ready(w, w->next);
     *(int32_t *)AP(2) = w->next;
     w->next = (w->next + 1) % (w->active ? w->active : 1);
     RET(0);
@@ -875,6 +900,9 @@ NVN(nvnQueuePresentTexture) {
     // (with the texture: the render thread presents it later, and the game may set another crop by then)
     memcpy(t->present_crop, w->crop, sizeof t->present_crop);
     backend_present(t);
+    // (its item, or the submission it ended with: what the next acquire of texture i waits for. An item another
+    // thread queued just after it only makes that wait a little later, never too early.)
+    w->shown[i] = rq_on() ? rq_fence_seq() : renderer_issued_seq();
 }
 
 // ================================================================== small state objects

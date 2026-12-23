@@ -1,0 +1,364 @@
+# Pinned clang/LLVM toolchain repack (spec §7.1, owner decision: repack
+# official upstream per-platform archives, no LLVM source build).
+#
+# Per platform this workflow downloads the PINNED upstream LLVM release
+# archive, slims it down to what building the game code provably reads
+# (§7.2 keep-list: clang, ld.lld/lld-link, llvm-ar, clang builtin
+# headers, compiler-rt builtins for the target, plus the upstream
+# LICENSE.TXT — the Apache-2.0-with-LLVM-exception notices ship inside
+# every archive, spec §13), runs the SDK-free S2 probe against a fresh
+# copy of the slim tree, packs it as llvm-<version>-<system>.tar.gz and
+# publishes all six platforms on ONE immutable release with SHA256SUMS.
+#
+# Never-replace rule (fsr-native.yml precedent): the publish job FAILS
+# if the release tag already exists. The app trusts builder/tools.lock's
+# hashes, so a changed toolchain gets a new repack revision (bump the
+# -r<N> suffix here and in tools.lock together), never a replaced asset.
+# The publish output prints ready-to-paste tools.lock lines; adding them
+# to builder/tools.lock is the follow-up commit after the first green
+# run (hashes/sizes are never invented by hand — this file is the only
+# source of expected hashes, §7.1).
+#
+# SDK-free probe + S2 eligibility gate (C5, §7.2 item 5): the probe runs
+# with an EMPTY toolchain cache (a fresh copy of the slim tree) and an
+# EMPTY environment (no host SDK include/lib paths: CPATH, INCLUDE, LIB,
+# SDKROOT, ... are all absent under `env -i`). It compiles one .ll unit
+# and one .c unit freestanding/-nostdlib and links the mixed gamelib
+# shape per platform (Windows: implib via lld-link /DLL /IMPLIB from a
+# dlltool-made import library; macOS: -shared -undefined dynamic_lookup;
+# Linux: -shared), then asserts both symbols with the upstream llvm-nm.
+# The slim archive therefore contains NO host-SDK sysroot bits today —
+# only files from the upstream LLVM tree. The eligibility step FAILS
+# the job (S2 gate) if anything outside the §7.2 keep-list is present:
+# a sysroot component whose redistribution eligibility is not recorded
+# in spec §13 must be dropped (probe must still pass) or this job fails
+# for that platform. Nothing is included silently.
+#
+# Manual dispatch only (like fsr-native.yml): publishing is deliberate.
+# FIRST-RUN CHECKS (Task 12): verify each matrix entry's upstream asset
+# suffix against the llvmorg release page for the pinned version —
+# notably windows-arm64 (no native ARM64 Windows asset is assumed; the
+# x64 asset's clang cross-compiles the aarch64 probe, and on
+# windows-11-arm it runs under x64 emulation) and macos-15-intel (drop
+# or retarget that entry if the runner label is unavailable). The
+# download step fails loudly naming the URL if an asset name is wrong.
+name: Toolchain repack (clang/LLVM)
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_version:
+        description: 'Upstream LLVM version to repack (pinned; asset names + manifest version derive from it)'
+        required: true
+        default: '19.1.7'
+permissions:
+  contents: read
+env:
+  LLVM_VERSION: ${{ inputs.llvm_version }}
+  REPACK_VERSION: ${{ inputs.llvm_version }}-r1
+jobs:
+  repack:
+    name: repack (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            runner: windows-2022
+            system: x86_64-pc-windows-msvc
+            asset_suffix: win64.zip
+            clang_triple: x86_64-pc-windows-msvc
+            probe_kind: windows
+            rt_dir: windows
+            rt_arch: x86_64
+            dlltool_machine: i386:x86-64
+          - label: windows-arm64
+            runner: windows-11-arm
+            system: aarch64-pc-windows-msvc
+            asset_suffix: win64.zip
+            clang_triple: aarch64-pc-windows-msvc
+            probe_kind: windows
+            rt_dir: windows
+            rt_arch: aarch64
+            dlltool_machine: arm64
+          - label: linux-x64
+            runner: ubuntu-24.04
+            system: x86_64-pc-linux-gnu
+            asset_suffix: Linux-X64.tar.xz
+            clang_triple: x86_64-pc-linux-gnu
+            probe_kind: linux
+            rt_dir: linux
+            rt_arch: x86_64
+            dlltool_machine: ''
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            system: aarch64-pc-linux-gnu
+            asset_suffix: ARM64-Linux.tar.xz
+            clang_triple: aarch64-pc-linux-gnu
+            probe_kind: linux
+            rt_dir: linux
+            rt_arch: aarch64
+            dlltool_machine: ''
+          - label: macos-arm64
+            runner: macos-15
+            system: aarch64-apple-darwin
+            asset_suffix: macOS-ARM64.tar.xz
+            clang_triple: arm64-apple-darwin
+            probe_kind: macos
+            rt_dir: darwin
+            rt_arch: arm64
+            dlltool_machine: ''
+          - label: macos-x64
+            runner: macos-15-intel
+            system: x86_64-apple-darwin
+            asset_suffix: macOS-X64.tar.xz
+            clang_triple: x86_64-apple-darwin
+            probe_kind: macos
+            rt_dir: darwin
+            rt_arch: x86_64
+            dlltool_machine: ''
+    env:
+      SYSTEM: ${{ matrix.system }}
+      ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+      CLANG_TRIPLE: ${{ matrix.clang_triple }}
+      PROBE_KIND: ${{ matrix.probe_kind }}
+      RT_DIR: ${{ matrix.rt_dir }}
+      RT_ARCH: ${{ matrix.rt_arch }}
+      DLLTOOL_MACHINE: ${{ matrix.dlltool_machine }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download pinned upstream LLVM archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="LLVM-${LLVM_VERSION}-${ASSET_SUFFIX}"
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${ASSET}"
+          mkdir -p work/upstream-dl
+          if ! curl -fL --retry 3 -o "work/upstream-dl/${ASSET}" "$URL"; then
+            echo "::error::cannot download ${URL} — verify the upstream asset name for LLVM ${LLVM_VERSION} on the llvmorg release page (first-run check)"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then H=$(sha256sum "work/upstream-dl/${ASSET}" | cut -d' ' -f1); else H=$(shasum -a 256 "work/upstream-dl/${ASSET}" | cut -d' ' -f1); fi
+          echo "upstream ${ASSET}: sha256=${H} (provenance record only; the manifest hash covers the REPACKED archive)"
+          echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
+      - name: Unpack upstream + slim to the §7.2 keep-list
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/upstream
+          case "$ASSET" in
+            *.zip)
+              if command -v unzip >/dev/null 2>&1; then unzip -q "work/upstream-dl/${ASSET}" -d work/upstream
+              else 7z x -y -owork/upstream "work/upstream-dl/${ASSET}" >/dev/null; fi ;;
+            *) tar -xJf "work/upstream-dl/${ASSET}" -C work/upstream ;;
+          esac
+          SRC=$(find "$PWD/work/upstream" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          [ -n "$SRC" ] || { echo "::error::no top-level directory in upstream archive"; exit 1; }
+          [ -f "$SRC/LICENSE.TXT" ] || { echo "::error::${SRC}/LICENSE.TXT missing — license notices must ship with the repack (§13)"; exit 1; }
+          echo "SRC=${SRC}" >> "$GITHUB_ENV"
+          SLIM="$PWD/work/slim"
+          mkdir -p "$SLIM/bin" "$SLIM/lib/clang"
+          # Keep-list binaries (§7.2): clang, ld.lld/lld-link, llvm-ar.
+          # No clang++ (gamelib is C + .ll), no debuggers, no sanitizer
+          # runtimes, no other targets' tools.
+          for t in clang ld.lld lld-link llvm-ar; do
+            for ext in "" ".exe"; do
+              if [ -e "$SRC/bin/${t}${ext}" ]; then cp -a "$SRC/bin/${t}${ext}" "$SLIM/bin/"; fi
+            done
+          done
+          { [ -e "$SLIM/bin/clang" ] || [ -e "$SLIM/bin/clang.exe" ]; } || { echo "::error::slim copy has no clang"; exit 1; }
+          CLANGVER=$(ls "$SRC/lib/clang" | head -n 1)
+          echo "CLANGVER=${CLANGVER}" >> "$GITHUB_ENV"
+          # Clang builtin headers (probe-derived: the headers the probe
+          # compile actually reads; keeping upstream's include/ tree is
+          # the conservative v1 choice, still upstream files only).
+          cp -R "$SRC/lib/clang/${CLANGVER}/include" "$SLIM/lib/clang/${CLANGVER}/include"
+          # Compiler-rt builtins for this platform only, sanitizers out.
+          RT_SRC="$SRC/lib/clang/${CLANGVER}/lib/${RT_DIR}"
+          [ -d "$RT_SRC" ] || { echo "::error::no compiler-rt dir ${RT_SRC} (have: $(ls "$SRC/lib/clang/${CLANGVER}/lib" 2>/dev/null))"; exit 1; }
+          mkdir -p "$SLIM/lib/clang/${CLANGVER}/lib/${RT_DIR}"
+          n=0
+          for f in "$RT_SRC"/*.a; do
+            [ -e "$f" ] || continue
+            case "$(basename "$f")" in
+              *san*|*profile*|*safestack*) echo "dropping runtime $(basename "$f")" ;;
+              *"${RT_ARCH}"*) cp -L "$f" "$SLIM/lib/clang/${CLANGVER}/lib/${RT_DIR}/"; n=$((n+1)) ;;
+              *) echo "note: skipping non-target compiler-rt $(basename "$f")" ;;
+            esac
+          done
+          [ "$n" -gt 0 ] || { echo "::error::no compiler-rt builtins for ${RT_ARCH} copied from ${RT_SRC}"; exit 1; }
+          # Redistribution notices for the repacked clang/LLVM bits (§13).
+          cp -L "$SRC/LICENSE.TXT" "$SLIM/LICENSE-llvm.txt"
+          find "$SLIM" \( -type f -o -type l \) | sort
+          du -sh "$SLIM" || true
+      - name: S2 eligibility gate (no unrecorded sysroot bits)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SLIM="$PWD/work/slim"
+          [ -f "$SLIM/LICENSE-llvm.txt" ] || { echo "::error::LICENSE-llvm.txt missing from slim archive"; exit 1; }
+          cd "$SLIM"
+          bad=0
+          while IFS= read -r f; do
+            rel="./${f#./}"
+            case "$rel" in
+              ./bin/clang|./bin/clang.exe|./bin/ld.lld|./bin/ld.lld.exe|./bin/lld-link|./bin/lld-link.exe|./bin/llvm-ar|./bin/llvm-ar.exe) ;;
+              ./lib/clang/*/include|./lib/clang/*/include/*) ;;
+              ./lib/clang/*/lib/*/*) ;;
+              ./LICENSE-llvm.txt) ;;
+              *) echo "::error::slim archive contains ${rel}, outside the §7.2 keep-list"; bad=1 ;;
+            esac
+          done < <(find . \( -type f -o -type l \) | sort)
+          if [ "$bad" = 1 ]; then
+            echo "::error::S2 gate: a component above is a sysroot/toolchain bit whose redistribution eligibility is NOT recorded in spec §13. Drop it (the SDK-free probe must still pass) or record eligibility in §13 before publishing — never include it silently."
+            exit 1
+          fi
+          echo "S2 gate passed: slim archive carries ONLY upstream LLVM files (Apache-2.0 with LLVM exception, LICENSE-llvm.txt included) and NO host-SDK sysroot bits. Any future sysroot bit needs a §13 eligibility entry first (C5)."
+      - name: SDK-free probe (empty cache, empty env, mixed .ll + .c)
+        shell: bash
+        env:
+          # Keep lld-link /DLL-style switches intact under Git Bash.
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          set -euo pipefail
+          WORK="$PWD/work/probe"
+          CACHE="$WORK/cache/llvm-${REPACK_VERSION}-${SYSTEM}"
+          rm -rf "$WORK"; mkdir -p "$CACHE" "$WORK/src"
+          cp -a "$PWD/work/slim/." "$CACHE/"
+          CLANG="$CACHE/bin/clang"; [ -f "$CLANG" ] || CLANG="$CACHE/bin/clang.exe"
+          [ -f "$CLANG" ] || { echo "::error::no clang in probe cache copy"; exit 1; }
+          cat > "$WORK/src/probe.c" <<'EOF'
+          int c_probe(int a, int b) { return a + b; }
+          #if defined(_WIN32)
+          __declspec(dllimport) void c_host(void);
+          void call_host(void) { c_host(); }
+          #endif
+          EOF
+          cat > "$WORK/src/probe.ll" <<'EOF'
+          declare i32 @c_probe(i32, i32)
+          define i32 @ll_probe(i32 %a, i32 %b) {
+          entry:
+            %r = call i32 @c_probe(i32 %a, i32 %b)
+            ret i32 %r
+          }
+          EOF
+          # SDK-free: env -i — no CPATH/INCLUDE/LIB/LIBRARY_PATH/SDKROOT
+          # or any other host SDK path beyond this probe environment.
+          probe_env=(env -i PATH="$PATH" HOME="$WORK" TMPDIR="$WORK" LC_ALL=C)
+          cd "$WORK/src"
+          "${probe_env[@]}" "$CLANG" --target="$CLANG_TRIPLE" -ffreestanding -nostdlib -c probe.ll -o probe_ll.o
+          "${probe_env[@]}" "$CLANG" --target="$CLANG_TRIPLE" -ffreestanding -nostdlib -c probe.c -o probe_c.o
+          case "$PROBE_KIND" in
+            linux)
+              "${probe_env[@]}" "$CLANG" --target="$CLANG_TRIPLE" -nostdlib -shared probe_ll.o probe_c.o -o probe.so
+              OUT=probe.so ;;
+            macos)
+              "${probe_env[@]}" "$CLANG" --target="$CLANG_TRIPLE" -nostdlib -shared -undefined dynamic_lookup probe_ll.o probe_c.o -o probe.dylib
+              OUT=probe.dylib ;;
+            windows)
+              DLLTOOL="${SRC}/bin/llvm-dlltool"; [ -f "$DLLTOOL" ] || DLLTOOL="${SRC}/bin/llvm-dlltool.exe"
+              printf 'LIBRARY probehost.exe\nEXPORTS\nc_host\n' > host.def
+              "$DLLTOOL" -m "$DLLTOOL_MACHINE" -d host.def -l probehost.lib
+              LLD="$CACHE/bin/lld-link"; [ -f "$LLD" ] || LLD="$CACHE/bin/lld-link.exe"
+              # Implib shape (§5.5): the .c unit imports c_host from the
+              # host executable's import library, exactly like the
+              # gamelib link does from the app.
+              "$LLD" /DLL /NOENTRY /IMPLIB:probe.lib /OUT:probe.dll probe_ll.o probe_c.o probehost.lib
+              [ -s probe.lib ] || { echo "::error::lld-link produced no import library"; exit 1; }
+              OUT=probe.dll ;;
+            *) echo "::error::unknown probe_kind ${PROBE_KIND}"; exit 1 ;;
+          esac
+          # Assert symbols with the UPSTREAM llvm-nm (assertion tool
+          # only — it is not shipped in the slim archive).
+          NM="${SRC}/bin/llvm-nm"; [ -f "$NM" ] || NM="${SRC}/bin/llvm-nm.exe"
+          "$NM" "$OUT" > nm.txt || { echo "::error::llvm-nm failed on ${OUT}"; cat nm.txt; exit 1; }
+          cat nm.txt
+          grep -q 'll_probe' nm.txt || { echo "::error::ll_probe symbol missing from ${OUT}"; exit 1; }
+          grep -q 'c_probe' nm.txt || { echo "::error::c_probe symbol missing from ${OUT}"; exit 1; }
+          echo "SDK-free S2 probe passed for ${SYSTEM}: mixed .ll+.c compiled and linked from an empty cache with no host SDK paths; symbols ll_probe + c_probe present in ${OUT}."
+          echo "PROBE_OUT=${OUT}" >> "$GITHUB_ENV"
+      - name: Pack, hash, print the tools.lock line
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_ASSET="llvm-${REPACK_VERSION}-${SYSTEM}.tar.gz"
+          tar -cf - -C work/slim . | gzip -n > "work/${OUT_ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then SHA=$(sha256sum "work/${OUT_ASSET}" | cut -d' ' -f1); else SHA=$(shasum -a 256 "work/${OUT_ASSET}" | cut -d' ' -f1); fi
+          SIZE=$(wc -c < "work/${OUT_ASSET}" | tr -d ' ')
+          printf '%s  %s\n' "$SHA" "$OUT_ASSET" > work/SHA256SUMS
+          printf 'tool llvm %s %s %s %s %s llvm-%s-%s . https://github.com/%s/releases/download/llvm-%s/%s\n' \
+            "$REPACK_VERSION" "$SYSTEM" "$SHA" "$SIZE" "$REPACK_VERSION" "$SYSTEM" \
+            "$GITHUB_REPOSITORY" "$REPACK_VERSION" "$OUT_ASSET" > work/manifest-line.txt
+          cat work/SHA256SUMS work/manifest-line.txt
+          { echo "### toolchain ${SYSTEM}"; echo "asset: ${OUT_ASSET} (${SIZE} bytes)"; echo '```'; cat work/manifest-line.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-${{ matrix.system }}
+          path: |
+            work/llvm-*.tar.gz
+            work/SHA256SUMS
+            work/manifest-line.txt
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    name: publish immutable toolchain release
+    needs: repack
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: toolchain-*
+          path: dist
+      - name: Verify full platform set + per-archive checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          for s in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-linux-gnu aarch64-pc-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            [ -f "toolchain-${s}/manifest-line.txt" ] || { echo "::error::missing platform ${s} — refusing to publish a partial toolchain set"; exit 1; }
+            (cd "toolchain-${s}" && sha256sum -c SHA256SUMS)
+          done
+          cat toolchain-*/manifest-line.txt | sort > ../manifest-lines.txt
+          cat manifest-lines.txt
+          # One combined SHA256SUMS over the release assets.
+          cat toolchain-*/SHA256SUMS | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          ls -la toolchain-*/*.tar.gz
+      - name: Publish release (never replace)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          cd dist
+          set -euo pipefail
+          TAG="llvm-${REPACK_VERSION}"
+          # (never replace: the app trusts this release's SHA256SUMS via
+          # builder/tools.lock; a changed toolchain needs a new repack
+          # revision — bump -r<N> in this workflow and tools.lock.)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} already exists: bump the repack revision (REPACK_VERSION) for a new toolchain"
+            exit 1
+          fi
+          {
+            echo "Pinned clang/LLVM toolchain archives for SkywardRecomp, repacked from the official upstream LLVM ${LLVM_VERSION} release by .github/workflows/toolchain.yml and slimmed per spec §7.2 (clang, ld.lld/lld-link, llvm-ar, builtin headers, target compiler-rt builtins; each archive carries LICENSE-llvm.txt — Apache-2.0 with LLVM exception)."
+            echo
+            echo "Each archive passed the SDK-free S2 probe (empty toolchain cache, no host SDK paths; mixed .ll + .c stub linked in the gamelib shape for its platform). No host-SDK sysroot bits are included; any future sysroot bit requires a spec §13 redistribution-eligibility entry first (C5)."
+            echo
+            echo "## builder/tools.lock lines (add in a follow-up commit; hashes come from here, never from a server)"
+            echo
+            echo '```'
+            cat ../manifest-lines.txt
+            echo '```'
+            echo
+            echo "## Checksums (sha256)"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > ../notes.md
+          gh release create "$TAG" --target "${{ github.sha }}" --title "LLVM toolchain ${REPACK_VERSION} (repacked)" --notes-file ../notes.md --prerelease --latest=false toolchain-*/*.tar.gz SHA256SUMS
+          gh release view "$TAG" --json url,isDraft,isPrerelease,assets -q '.url, .isDraft, .isPrerelease, (.assets[] | "\(.name) \(.size)")'
+          { echo "### Published ${TAG}"; echo 'Add these lines to builder/tools.lock in a follow-up commit:'; echo '```'; cat ../manifest-lines.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

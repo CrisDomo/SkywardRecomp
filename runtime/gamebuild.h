@@ -1,5 +1,5 @@
 // Builds the game code library (runtime/gamelib.h) on the player's machine, from their own game files: the generator
-// (tools/gen.py; shipped frozen as skywardgen/) turns exefs/main and exefs/sdk into C, the bundled compiler (zig/) builds
+// (the Rust skywardgen, builder/crates/skywardgen; shipped as skywardgen/) turns exefs/main and exefs/sdk into C, the bundled compiler (zig/) builds
 // that into <game_dir>/skywardgame.*. The compiled pieces are kept in <game_dir>/.gamebuild: an update compiles only the
 // pieces whose generated C changed.
 #pragma once
@@ -23,7 +23,7 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *opts, char *why, s
 bool gamebuild_killed(void);
 // After a failed gamebuild_run: Windows security settings (Control Flow Guard) stopped the generator (#337).
 bool gamebuild_cfg_stopped(void);
-// The generator and the compiler are there (shipped builds; a source checkout with tools/venv and clang).
+// The generator and the compiler are there (shipped builds; a source checkout with cargo-built skywardgen and clang).
 bool gamebuild_available(void);
 
 #ifdef __cplusplus

@@ -22,6 +22,8 @@ static uint64_t input_buttons_now(void);
 #include <assert.h>
 
 bool menu_is_open(void) { return false; }
+uint64_t renderer_present_count(void) { return 0; }
+void bridge_poll(uint64_t now) { (void)now; }  // (runtime/bridge.c, off by default)
 bool menu_input_captured(void) { return false; }  // (no overlay menu or name entry up: the keys and pad are the game's)
 Settings g_settings;
 KEvent *kernel_create_event_pair(uint32_t *w, uint32_t *r) { abort(); }
@@ -47,7 +49,7 @@ static SDL_JoystickID attach(const char *name) {
     SDL_VirtualJoystickDesc d;
     SDL_INIT_INTERFACE(&d);
     d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = 6, d.nbuttons = 15, d.axis_mask = 0x3f, d.button_mask = 0x7fff;
-    d.name = name;
+    d.name = name, d.vendor_id = 0x1209, d.product_id = 0x0001;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
     assert(id && SDL_OpenJoystick(id));  // (open already, as the start screen leaves every controller)
     return id;
@@ -75,6 +77,7 @@ int main(void) {
                          SDL_HINT_JOYSTICK_WGI, SDL_HINT_JOYSTICK_GAMEINPUT, SDL_HINT_JOYSTICK_DIRECTINPUT,
                          SDL_HINT_XINPUT_ENABLED};
     for (size_t i = 0; i < sizeof off / sizeof *off; i++) SDL_SetHint(off[i], "0");  // (physical controllers: left alone)
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x1209/0x0001");  // (Linux has no hint of the kind above)
     assert(SDL_Init(SDL_INIT_GAMEPAD));
     for (int i = 0; i < BIND_PAD_COUNT; i++) g_bind_pad[i] = -1;
     g_bind_pad[BIND_A] = SDL_GAMEPAD_BUTTON_SOUTH;

@@ -31,6 +31,10 @@ typedef struct { uint32_t w, h, levels; } TexPackPlan;
 // Scan once, recursively under <data root>/textures (a few levels deep). Missing folder is logged once
 // and is not an error.
 void texpack_packs_init(void);
+// Scan the pack folder again at the next lookup (any thread); the generation counts the requests (textures.c re-checks
+// every texture when it changes)
+void texpack_packs_rescan(void);
+unsigned texpack_packs_generation(void);
 // True when at least one .dds or .png pack file is available (cheap early-out for the upload hook).
 bool texpack_packs_enabled(void);
 

@@ -32,6 +32,8 @@ static inline void __attribute__((format(printf, 1, 2))) rt_log(const char *fmt,
 #define GUEST_HI     0x7320000000ull
 #define MAIN_BASE    0x7000000000ull
 #define SDK_BASE     0x7040000000ull   // (SS HD: main + bss reaches 0x702d034000, so the sdk sits above it; matches gen.py's base)
+#define SUBSDK0_BASE 0x702D033000ull   // (the console loader's back-to-back layout: right after main's total, runtime/codemods.h; evidence in docs/rust-llvm-builder-phase2-subsdk-bases.md)
+#define SUBSDK1_BASE 0x702D9FB000ull   // (SUBSDK0_BASE + subsdk0's total 0x9C8000, same evidence; + subsdk1's total lands subsdk8 at 0x702E0A1000)
 #define HLE_BASE     0x7080000000ull   // fake addresses for host-implemented functions
 #define HLE_SIZE     0x0000100000ull
 #define TLS_BASE     0x7090000000ull
@@ -47,14 +49,18 @@ static inline void __attribute__((format(printf, 1, 2))) rt_log(const char *fmt,
 typedef struct Module {
     const char *name;
     uint64_t base, size;
+    uint64_t total;  // (the console loader's footprint: data end + bss rounded up to 4 KiB, codemods_nso_total — the overlap checks' basis, not the 16 KiB-rounded commit size)
     uint64_t text_off, text_size, ro_off, ro_size, data_off, data_size;
     uint64_t dynamic, init, fini, init_array, init_array_sz, fini_array, fini_array_sz;
     uint64_t symtab, strtab, nsyms;
 } Module;
 
-extern Module g_modules[4];
+extern Module g_modules[6];  // (main, sdk, subsdk0, subsdk1, and a code mod's own module fit)
 extern int g_nmodules;
-void loader_load(const char *exefs_dir);  // (again after a reboot: modules are reloaded into wiped memory)
+// main_nso / sdk_nso: a code mod's patched main / sdk, or NULL. extra_name / extra_nso / extra_base: the module a code mod
+// brings of its own (subsdk8), loaded at the base its patched main expects (runtime/codemods.h), or NULL.
+void loader_load(const char *exefs_dir, const char *main_nso, const char *sdk_nso, const char *extra_name, const char *extra_nso,
+                 uint64_t extra_base);  // (again after a reboot: modules are reloaded into wiped memory)
 uint64_t loader_find_symbol(const char *name);
 const char *loader_symbol_at(uint64_t addr, uint64_t *offset);
 
@@ -69,6 +75,8 @@ void rt_fatal_trace(void) __attribute__((noreturn));
 // runtime/crash_explain.c: the fatal line / crash spot, and the player's explanation of it (the crash dialog)
 void rt_fatal_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_crash_fault(const char *what, uint64_t fa, uint64_t pc);
+void rt_crash_regs(const uint64_t *x);  // the crashing thread's guest registers (crash_explain.c)
+const char *rt_crash_line(void);        // the fatal line, or "fatal"
 void rt_crash_explain(char *out, size_t n, const char *log_path);
 // runtime/fatal_timeout.c: the fatal path's watchdog (issue #19: a modal crash dialog must not keep a dead process alive)
 void rt_fatal_timeout_arm(int secs);
@@ -94,7 +102,8 @@ int ipc_handle_request(Cpu *c, uint32_t handle);
 uint32_t ipc_connect_named_port(const char *name);
 
 // ---- in-place reboot (main.c): switch seeds or go back to the start screen without leaving the process
-enum { RT_REBOOT_NONE, RT_REBOOT_GAME, RT_REBOOT_TITLE };  // GAME: boot again at once (new seed); TITLE: start screen
+enum { RT_REBOOT_NONE, RT_REBOOT_GAME, RT_REBOOT_TITLE, RT_REBOOT_RELAUNCH };  // GAME: boot again at once (new seed);
+// TITLE: start screen; RELAUNCH: a new process (settings the GPU device or NGX read once), back into the game if it ran
 void rt_request_reboot(int kind);  // any thread; the window loop (ui_run) returns it and main() carries it out
 int rt_reboot_requested(void);
 extern volatile int g_rt_unwind;   // set while guest threads are being stopped (kernel.c)

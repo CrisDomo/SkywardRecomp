@@ -1,6 +1,6 @@
 /* Game-free check of the fatal path's watchdog (runtime/fatal_timeout.c, issue #19): armed for 1 s, the process must be
  * ended by the OS during a 30 s block - what a crash dialog that cannot be dismissed does to the crashing thread.
- * tools/test_fatal_timeout.py asserts that the end was the watchdog's own kill and how fast it came. No game files. */
+ * builder/crates/repotests/tests/native_tests.rs asserts that the end was the watchdog's own kill and how fast it came. No game files. */
 #include <stdio.h>
 
 #include "../runtime/rt.h"

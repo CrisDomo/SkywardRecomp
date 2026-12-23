@@ -1,4 +1,4 @@
-// Frame pacing: SS HD's frame controller (tools/patches.py FRAME_CTRL_INTERVAL_SITE) takes the frame rate
+// Frame pacing: SS HD's frame controller (builder/crates/sem/src/patches.rs FRAME_CTRL_INTERVAL_SITE) takes the frame rate
 // setting's present interval, timestep and period.
 #include <stdlib.h>
 
@@ -6,7 +6,7 @@
 #include "../hle.h"
 #include "../settings.h"
 
-// The frame rate setting (Settings.fps_target). SS HD's frame controller (tools/patches.py FRAME_CTRL_INTERVAL_SITE)
+// The frame rate setting (Settings.fps_target). SS HD's frame controller (builder/crates/sem/src/patches.rs FRAME_CTRL_INTERVAL_SITE)
 // averages its last 10 frames' time in vsyncs: 1.5 or more picks present interval 2 and a world timestep of 1.0 (in
 // 1/30 s), else interval 1 and 0.5 (its FRAME_TIMESTEP global). With a target, the average reads as 2 (30) or 1 (the
 // rest: the game never drops itself to 30), and the timestep is the target's frame time, or the time that really passed
@@ -24,11 +24,9 @@ float rt_frame_interval_avg(float game_avg) {
 static float frame_step = 1.0f;  // (the last timestep handed out: the period follows it)
 
 float rt_frame_timestep(float game_value) {
-    extern uint64_t slow_shader_build_ns(void);  // nvn/slowframe.c
-    static uint64_t last, last_build;
+    static uint64_t last;
     uint64_t now = plat_now_ns(), dt = last ? now - last : 16666667ull;
-    uint64_t build = slow_shader_build_ns(), build_dt = last ? build - last_build : 0;
-    last = now, last_build = build;
+    last = now;
     int t = rt_fps_target();
     if (t == FPS_AUTO) return game_value;
     float s = (float)dt * 3e-8f;  // (ns -> 1/30 s)
@@ -38,18 +36,10 @@ float rt_frame_timestep(float game_value) {
     // A frame over one step (a stall) gives one step, the game's own longest; the rest is carried and handed out on
     // the next frames, each still at most one step, so the world catches up with the time that passed. Dropped, the
     // in-engine cutscenes fall behind their streamed sound for good (SKY-40; Longshot's hos_movie_frames, same idea).
-    // Only shader/pipeline builds carry time: an area load under 2 s (no shader stall, or over 200 ms of non-shader
-    // time) drops behind instead of speeding up the next area.
+    // Over 2 s (a load) nothing is carried: there is nothing to keep in step with.
     static float behind;
-    if (dt > 2000000000ull || dt > build_dt + 200000000ull) {
-        behind = 0;
-        if (s > 1.0f) s = 1.0f;
-    } else if (s > 1.0f) {
-        float build_s = (float)build_dt * 3e-8f;
-        float carry = s - 1.0f;
-        if (build_s < carry) carry = build_s;
-        behind += carry, s = 1.0f;
-    }
+    if (dt > 2000000000ull) behind = 0;
+    else if (s > 1.0f) behind += s - 1.0f, s = 1.0f;
     if (s < lo) s = lo;
     float pay = behind < 1.0f - s ? behind : 1.0f - s;
     if (pay > 0) behind -= pay, s += pay;

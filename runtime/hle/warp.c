@@ -2,6 +2,8 @@
 // here: its level-jump request and AddItem addresses have no SS counterpart.)
 #include "../game_addresses.h"
 #include <stdint.h>
+#include <string.h>
+#include "../crash_detect.h"
 
 #include "../hle.h"
 #include "game_scene.h"
@@ -21,9 +23,29 @@ int game_in_play(void) {
     return in;
 }
 
-// SS's stage name and camera zone are not known yet: nothing reads LA's. Frame pacing (runtime/nvn/pace.c) hashes them as
-// the scene a frame shows, the slow-frame log and the renderers' level-change checks compare the name.
-const char *game_level_name(void) { return "-"; }
+// The current stage name ("F000", "F020"...; dScGame_c::currentSpawnInfo.stageName) and camera zone. Frame pacing
+// (runtime/nvn/pace.c) hashes them as the scene a frame shows, the slow-frame log and the renderers' level-change checks
+// compare the name; the crash note keeps the stage. "-" before the game is in play or where the table has no address.
+static char g_stage[16];
+const char *game_level_name(void) {
+    if (!g_ga || !GA(GAME_STAGE_NAME)) return "-";
+    const char *s = (const char *)(uintptr_t)GA(GAME_STAGE_NAME);
+    char tmp[16];
+    int i = 0;
+    for (; i < 15 && s[i]; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < 0x20 || ch > 0x7e) return "-";
+        tmp[i] = (char)ch;
+    }
+    tmp[i] = 0;
+    if (!i) return "-";
+    if (strcmp(tmp, g_stage)) {
+        memcpy(g_stage, tmp, sizeof g_stage);
+        LOG("[stage] %s\n", g_stage);
+        crash_detect_stage(g_stage);
+    }
+    return g_stage;
+}
 uint64_t game_camera_zone(void) { return 0; }
 
 // Debug: who calls vector::at() out of range? Log the guest return address and frame chain, then stop.

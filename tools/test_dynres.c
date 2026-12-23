@@ -1,5 +1,5 @@
 // Dynamic resolution's controller (runtime/nvn/output_scale.c) driven by a simulated GPU: no game files, no window.
-// Build + run: tools/test_dynres.py (prints each case's factor path; exits non-zero when a case misbehaves).
+// Build + run: builder/crates/repotests/tests/native_tests.rs (prints each case's factor path; exits non-zero when a case misbehaves).
 // The GPU: the game's part G = (a + b f^2) x scene x noise at factor f (a: what doesn't scale with the resolution), the
 // window step W (upscale / SMAA / menu: the window's size only). A frame takes G + W of GPU; with vsync and the
 // frames waiting for the display (fifo, as on Windows' Intel driver) it lasts the next multiple of 16.7 ms, with

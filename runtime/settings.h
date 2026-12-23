@@ -27,6 +27,7 @@ enum { FRAMEGEN_OFF = 0, FRAMEGEN_AUTO = 1, FRAMEGEN_MAX = 8 };
 enum { LATENCY_OFF = 0, LATENCY_ANTI_LAG = 1, LATENCY_REFLEX = 2 };
 // the frame rate: the game's own 60 / 30 (Auto), or a target the game's timestep follows (runtime/hle/framepace.c)
 enum { FPS_AUTO = 0, FPS_30 = 30, FPS_60 = 60, FPS_90 = 90, FPS_120 = 120, FPS_UNLOCKED = -1 };
+enum { AUDIO_OUT_STEREO = 0, AUDIO_OUT_MONO = 1, AUDIO_OUT_51 = 2, AUDIO_OUT_71 = 3 };  // the sound output (the Switch mixes 5.1 at most)
 enum { SHADOW_DEFAULT = 0, SHADOW_HIGH = 1 };  // the game's shadow map: the Switch's size or twice it (output_scale_shadow)
 enum { AO_SWITCH = 0, AO_HIGH = 1, AO_OFF = 2 };  // the game's ambient occlusion: the Switch's size, up to twice it (output_scale_ao), or none
 enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3 };
@@ -36,15 +37,18 @@ enum { CHAOS_LETTERS_OFF = 0, CHAOS_LETTERS_EXPLORED = 1, CHAOS_LETTERS_MAP = 2 
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
 // host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
-enum { LANG_AUTO = 0, LANG_ARABIC_PACK = 12, N_LANGUAGES };
+enum { LANG_AUTO = 0, LANG_ARABIC_PACK = 12, LANG_ES_LATAM = 13, N_LANGUAGES };  // es-419: LatAm Spanish (#47), served to the game as "es"
 extern const char *const g_language_codes[N_LANGUAGES];  // saved codes: "ja", "en-US", "es", ...
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 
+// The x86-64 instruction-set baseline the game code is built for (settings "game_isa"; the gamebuild
+// uses it for -march): v3 = AVX2+FMA+BMI2 (default), v2 = AVX1 (Sandy Bridge / 2011 or newer).
+enum { GAME_ISA_V3 = 0, GAME_ISA_V2 = 1 };
 typedef struct {
+    bool hud_edges;      // ultrawide: small HUD panes move toward the screen edges instead of sitting in the 16:9 box (SKY-85)
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool fullscreen;
-    int res_mode;        // RES_MATCH, 1..2 (N x the Switch's 1080p; 3x/4x hidden in 0.8.5, clamped to 2), RES_DYNAMIC,
-                         // RES_Q75/50/25 (share of the display)
+    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     bool res_auto;       // never chosen: the default for this GPU (settings_resolve_defaults); saved as "auto"
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     bool upscaler_auto;  // never chosen: the default for this GPU (settings_resolve_defaults); saved as "auto"
@@ -57,6 +61,11 @@ typedef struct {
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
     bool movie_audio;
+    bool movie_av1;        // movies: decode AV1 video on the CPU (dav1d). Off: the existing video codecs only
+    float music_volume;    // the game's music (BGM, battle music, fanfares), 1 = the game's own level (#66)
+    float effects_volume;  // every other sound: effects and voices, 1 = the game's own level (#66)
+    int audio_output;      // AUDIO_OUT_*: the speakers (live: services/audio.c audio_output_apply); 5.1 / 7.1 need a device with that many channels (SKY-84)
+    bool battle_music;     // off: regular enemies near Link don't switch to battle music; bosses and flying keep it (#67)
     bool show_fps;
     bool vsync;              // Vulkan: FIFO present (next launch). Metal: CAMetalLayer.displaySyncEnabled (live; default on)
     int fullscreen_monitor;  // 0 Auto: the window's current display; else the 1-based SDL display order
@@ -90,14 +99,17 @@ typedef struct {
     float motion_bias[3];  // the gyro's resting values (gravity-free rotation bias), from "Calibrate motion"
     bool dsu_enabled;      // a DSU (Cemuhook UDP) server's gyro swings the sword too (runtime/dsu.c; needs motion_controls)
     char dsu_host[64];     // the DSU server's address ("127.0.0.1")
+    bool bridge;           // the localhost guest-memory bridge for tools such as the Archipelago client (SKY-93; off)
+    int bridge_port;       // its TCP port, 127.0.0.1 only
     int dsu_port;          // its UDP port (26760 is Cemuhook's)
     bool rumble;         // controller vibration from the game (runtime/hle/input.c)
     bool skip_launcher; // Skip the start screen on launch; menu toggle restores it.
     int rumble_strength; // its intensity, percent (25 / 50 / 75 / 100)
     bool controller_light; // the controller's light bar shows Link's health (runtime/led.h, hle/input.c)
     bool bg_input;       // controllers keep working while the window isn't in front (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS)
-    bool move_360;       // analog movement in any direction (the game snaps the stick to 8): runtime/hle/qol.c
+    bool move_360;       // no effect: an LA leftover (its hle/qol.c went in 7bf4881e; SS moves in any direction). Kept: frozen ini key
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
+    int game_isa;        // GAME_ISA_*: the CPU baseline the game code is built for (restart)
     int prompts;         // PROMPTS_*: button glyphs (auto = follow the controller SDL reports): runtime/nvn/texpatch.c
     int menu_confirm;    // MENU_CONFIRM_*: game layout (right confirms, bottom goes back) or the controller's convention
     bool inv_keys;       // randomizer: show every dungeon's keys on the pause menu's Items page
@@ -106,6 +118,11 @@ typedef struct {
     int chaos_letters;   // CHAOS_LETTERS_*: room-shuffle doorway letters on the dungeon map
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
     bool look_asked;     // the start screen's one-time "original or Vivid?" question was answered (also queues the recommended video settings)
+    // The first-run calibration's record (runtime/autocal.c): the version it ran for, the plan it chose and the p95 it
+    // measured. Appended keys: autocal_version / autocal_plan / autocal_fps.
+    int autocal_version;
+    char autocal_plan[16];
+    float autocal_fps;
     bool recommended_pending;  // the recommended video settings wait for the GPU: the start screen runs before it is known (settings_apply_pending)
     bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)
     bool onedrive_kept;  // the start screen's OneDrive warning (Windows) was answered with Keep here
@@ -123,17 +140,24 @@ typedef struct {
     float cheat_move_speed;    // walk speed, 1.0x..2.0x (code patch)
     float cheat_run_speed;     // sprint speed, 1.0x..2.0x (code patch)
     float cheat_game_speed;    // game speed, 1.0x..2.0x (frame timestep)
-    int screen_filter;        // 0 Off, 1 Grayscale, 2 Vivid, 3 4K Mod (runtime/nvn/screen_filter.h)
+    int screen_filter;        // 0 Off, 1 Grayscale, 2 Vivid (runtime/nvn/screen_filter.h)
 } Settings;
 
 
-enum { N_SCREEN_FILTERS = 4 };
+enum { N_SCREEN_FILTERS = 3 };
 extern const char *const g_screen_filters[N_SCREEN_FILTERS];  // (the menu's names)
 
 extern Settings g_settings;
 
 void settings_load(void);
 void settings_save(void);
+// When a changed setting takes effect (the menu's restart bar, ui/shell.mm). Most at once. Some when the game boots, which
+// reads them then (Language, Sound output): a reboot of the game in place. Some only in a new process, since the GPU
+// device and NVIDIA's NGX start once (AMD Anti-Lag 2, DLSS / DLAA): a relaunch.
+enum { RESTART_NONE, RESTART_GAME, RESTART_APP };
+void settings_note_launch(void);        // main: the values this process started with
+void settings_note_boot(bool running);  // main: the game booted (true) or was torn down (false)
+int settings_restart_needed(char *labels, size_t n);  // RESTART_* for the changes since; labels: their menu names
 // A stored upscaler this OS's gate replaces (a Vulkan-only value saved on Windows, read on macOS) is kept in the ini
 // and answered by gpu_caps_gate(): say it once, with the reason and the value actually used, so the picture is never
 // silently different from the menu row. No line when the gate keeps the stored value. Called by settings_load (the
@@ -172,4 +196,5 @@ extern bool g_gpu_integrated;
 // The language code to serve the game ("es", "en-US", ...): the setting, or the host locale for LANG_AUTO
 const char *settings_language(void);
 // That code's name for the menu ("Spanish")
+const char *settings_isa_march(void);  // the -march for the selected CPU baseline (gamebuild)
 const char *settings_language_name(void);

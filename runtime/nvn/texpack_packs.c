@@ -24,7 +24,10 @@ static PackFile *g_packs;
 static int g_npacks;
 static int g_keys[MAX_PACKS];  // indices into g_packs, sorted by key
 static int g_hits;
-static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+// The packs on disk are scanned again when asked (texpack_packs_rescan: the Textures page, an install), on the render
+// thread at its next lookup, which is the only thread that reads g_packs
+static _Atomic unsigned g_want = 1;
+static unsigned g_have;
 
 static int cmp_pack(const void *a, const void *b) {
     return strcasecmp(((const PackFile *)a)->name, ((const PackFile *)b)->name);
@@ -100,8 +103,14 @@ void texpack_packs_init(void) {
         if (g_packs) atexit(log_final_count);
     }
     if (!g_packs) return;
-    pthread_once(&g_once, scan_packs);
+    unsigned want = g_want;
+    if (g_have == want) return;
+    g_have = want;
+    g_npacks = 0;
+    scan_packs();
 }
+void texpack_packs_rescan(void) { g_want++; }
+unsigned texpack_packs_generation(void) { return g_want; }
 
 void texpack_packs_log_hit(const char *name, const char *path) {
     int n = ++g_hits;

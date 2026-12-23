@@ -21,6 +21,7 @@
 #define CONTEXT_SP(c) ((uintptr_t)(c).Rsp)
 #endif
 
+#include "../crash_detect.h"
 void rt_crash_explain(char *out, size_t n, const char *log_path);  // runtime/crash_explain.c
 
 // ---- guest address space
@@ -97,6 +98,19 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     g_hi = hi;
     AddVectoredExceptionHandler(1, vectored_handler);
     return true;
+}
+
+bool plat_under_wine(void) {
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version");
+}
+
+void plat_write_tracking_off(const char *why) {
+    if (!g_write_watch) return;
+    const char *e = getenv("LARECOMP_WRITE_TRACKING");
+    if (e && atoi(e)) { fprintf(stderr, "[plat] page write tracking kept on (LARECOMP_WRITE_TRACKING=1): %s\n", why); return; }
+    fprintf(stderr, "[plat] page write tracking off: %s\n", why);
+    g_write_watch = false;
 }
 
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
@@ -488,27 +502,38 @@ static void log_to_file_without_console(void) {
     ReleaseMutex(g_log_mutex);
 }
 
-// The recompiled game code is built for x86-64-v3 (Makefile GENARCH: AVX2, FMA, BMI2): say so instead of crashing
-// with an illegal instruction on an older CPU.
+// The app itself is built for generic x86-64 and only needs AVX. The recompiled game code's baseline is the
+// "game_isa" setting (v3 = AVX2+FMA+BMI2 default, v2 = AVX): main.c checks cpu_supports_v3 against it before boot,
+// so an AVX1 machine can still open the settings and pick v2 instead of being locked out at launch.
 static void require_cpu(void) {
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2")) return;
-    MessageBoxA(NULL, "SkywardRecomp needs a CPU with AVX2 (Intel Haswell / 2013 or newer, AMD Excavator / Zen or newer).",
+    if (__builtin_cpu_supports("avx")) return;
+    MessageBoxA(NULL, "SkywardRecomp needs a CPU with AVX (Intel Sandy Bridge / 2011 or newer, AMD Bulldozer or newer).",
                 "SkywardRecomp", MB_ICONERROR | MB_OK);
     ExitProcess(1);
 #endif
     // ARM64 targets are compiled without x86 feature requirements; nothing to check here.
 }
+bool cpu_supports_v3(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+#else
+    return true;
+#endif
+}
 
 // Fatal error (rt_fatal_trace): what happened in plain words (runtime/crash_explain.c) in a message box, when there is
 // no console; the technical lines stay in the log.
+const char *plat_log_path(void) { return g_log_path; }
 void plat_fatal_notice(void) {
     publish_log();
     char text[1600];
     rt_crash_explain(text, sizeof text, g_log_path);
-    if (!g_log_path[0]) return;
     fflush(stderr);
+    if (crash_detect_say(text)) return;  // (the helper process shows it: runtime/crash_helper.c)
+    if (!g_log_path[0]) return;
     MessageBoxA(NULL, text, "SkywardRecomp", MB_ICONERROR | MB_OK);
 }
 
@@ -631,6 +656,7 @@ static void append_arg(char *out, size_t cap, const char *a) {
 // its exit code. (Exiting at once ended the process a launcher, Steam or a test script started about a second in,
 // with code 0, while the game ran on in another process.)
 void plat_exec(char *const argv[]) {
+    crash_detect_clean_exit();  // (the new process keeps its own journal)
     STARTUPINFOW si = {.cb = sizeof si};
     PROCESS_INFORMATION pi;
     BOOL ok;
@@ -744,7 +770,7 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) { return prw(fd, (v
 typedef struct { HANDLE process, job; } WinProcess;
 
 // Control Flow Guard off for one child (plat_spawn_no_cfg), as a process mitigation policy: it wins over the
-// system-wide Exploit protection setting, which the exe's header (tools/pe_no_cfg.py) does not (#337)
+// system-wide Exploit protection setting, which the exe's header (the Windows exe was once patched by a script for this) does not (#337)
 #ifndef PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
 #define PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY 0x00020007
 #endif
@@ -752,20 +778,62 @@ typedef struct { HANDLE process, job; } WinProcess;
 #define PROCESS_CREATION_MITIGATION_POLICY_CONTROL_FLOW_GUARD_ALWAYS_OFF (0x00000002ull << 40)
 #endif
 
+// CreateProcessW with only `handles` inherited. With plain bInheritHandles the child gets every inheritable handle of
+// the app, a file another thread has open just then included (the C runtime opens them inheritable), and while the child
+// runs that file can't be replaced: the compile pool starts compilers and stores objects side by side.
+// no_cfg: also with Control Flow Guard off. Returns 0, or the error.
+static DWORD create_child(const wchar_t *app, wchar_t *cmd, const wchar_t *dir, const STARTUPINFOW *si, HANDLE *handles,
+                          DWORD n, bool no_cfg, PROCESS_INFORMATION *pi) {
+    STARTUPINFOEXW six = {.StartupInfo = *si};
+    six.StartupInfo.cb = sizeof six;
+    DWORD64 policy[2] = {PROCESS_CREATION_MITIGATION_POLICY_CONTROL_FLOW_GUARD_ALWAYS_OFF, 0};
+    const DWORD attributes = no_cfg ? 2 : 1;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, attributes, 0, &size);
+    LPPROC_THREAD_ATTRIBUTE_LIST list = size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size) : NULL;
+    if (!list) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!InitializeProcThreadAttributeList(list, attributes, 0, &size)) {
+        const DWORD e = GetLastError();
+        free(list);
+        return e ? e : ERROR_NOT_SUPPORTED;
+    }
+    six.lpAttributeList = list;
+    BOOL ok = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, n * sizeof *handles, NULL, NULL) &&
+              (!no_cfg || UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, policy, sizeof policy,
+                                                    NULL, NULL)) &&
+              CreateProcessW(app, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                             NULL, dir, &six.StartupInfo, pi);
+    const DWORD e = ok ? 0 : GetLastError();
+    DeleteProcThreadAttributeList(list);
+    free(list);
+    return ok ? 0 : e ? e : ERROR_NOT_SUPPORTED;
+}
+
 // no_cfg: NULL = a plain start; else *no_cfg = 0 when the child runs with CFG off, or the error that prevented it
 // (then it is started without the policy)
-static PlatProc spawn_child(const char *const argv[], const char *log_path, bool append_log, unsigned long *no_cfg) {
+static PlatProc spawn_child(const char *cwd, const char *const argv[], const char *log_path, bool append_log,
+                            unsigned long *no_cfg, const char *stdin_path) {
     static __thread char cmd[32768];
     cmd[0] = 0;
     for (int i = 0; argv[i]; i++) append_arg(cmd, sizeof cmd, argv[i]);
-    static __thread wchar_t wcmd[32768], wlog[MAX_PATH];
+    static __thread wchar_t wcmd[32768], wlog[MAX_PATH], wcwd[MAX_PATH];
     MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wcmd, 32768);
+    if (cwd) MultiByteToWideChar(CP_UTF8, 0, cwd, -1, wcwd, MAX_PATH);
+    const wchar_t *dir = cwd ? wcwd : NULL;  // (the child's working folder; NULL: ours)
     MultiByteToWideChar(CP_UTF8, 0, log_path ? log_path : "NUL", -1, wlog, MAX_PATH);
     SECURITY_ATTRIBUTES sa = {.nLength = sizeof sa, .bInheritHandle = TRUE};
     HANDLE log = CreateFileW(wlog, append_log ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, append_log ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (log == INVALID_HANDLE_VALUE) return 0;
-    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = NULL, .hStdOutput = log,
+    HANDLE hin = NULL;
+    if (stdin_path) {
+        static __thread wchar_t win[MAX_PATH];
+        MultiByteToWideChar(CP_UTF8, 0, stdin_path, -1, win, MAX_PATH);
+        hin = CreateFileW(win, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hin == INVALID_HANDLE_VALUE) { CloseHandle(log); return 0; }
+    }
+    STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = hin, .hStdOutput = log,
                        .hStdError = log};
     PROCESS_INFORMATION pi;
     // CreateProcess doesn't resolve relative paths written with '/' (e.g. a helper under tools/): pass the program
@@ -773,39 +841,21 @@ static PlatProc spawn_child(const char *const argv[], const char *log_path, bool
     static __thread wchar_t wprog[MAX_PATH], wfull[MAX_PATH];
     MultiByteToWideChar(CP_UTF8, 0, argv[0], -1, wprog, MAX_PATH);
     for (wchar_t *p = wprog; *p; p++) if (*p == L'/') *p = L'\\';
-    // (a bare name like "python" has no folder: leave it to CreateProcess's PATH search, not the current folder)
+    // (a bare name has no folder: leave it to CreateProcess's PATH search, not the current folder)
     bool has_dir = wcschr(wprog, L'\\') != NULL || wcschr(wprog, L':') != NULL;
     const wchar_t *app = has_dir && GetFullPathNameW(wprog, MAX_PATH, wfull, NULL) ? wfull : NULL;
+    HANDLE handles[2] = {log, hin};
+    const DWORD nhandles = hin ? 2 : 1;
     BOOL ok = FALSE;
     if (no_cfg) {
-        *no_cfg = ERROR_NOT_SUPPORTED;
-        STARTUPINFOEXW six = {.StartupInfo = si};
-        six.StartupInfo.cb = sizeof six;
-        DWORD64 policy[2] = {PROCESS_CREATION_MITIGATION_POLICY_CONTROL_FLOW_GUARD_ALWAYS_OFF, 0};
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
-        six.lpAttributeList = size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size) : NULL;
-        if (!six.lpAttributeList || !InitializeProcThreadAttributeList(six.lpAttributeList, 1, 0, &size)) {
-            *no_cfg = six.lpAttributeList ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
-            free(six.lpAttributeList);
-            six.lpAttributeList = NULL;
-        } else if (!UpdateProcThreadAttribute(six.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, policy,
-                                              sizeof policy, NULL, NULL)) {
-            *no_cfg = GetLastError();
-        } else {
-            ok = CreateProcessW(app, wcmd, NULL, NULL, TRUE,
-                                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
-                                &six.StartupInfo, &pi);
-            *no_cfg = ok ? 0 : GetLastError();  // (older Windows: ERROR_INVALID_PARAMETER; or a policy refuses it)
-        }
-        if (six.lpAttributeList) {
-            DeleteProcThreadAttributeList(six.lpAttributeList);
-            free(six.lpAttributeList);
-        }
+        *no_cfg = create_child(app, wcmd, dir, &si, handles, nhandles, true, &pi);
+        ok = *no_cfg == 0;  // (older Windows: ERROR_INVALID_PARAMETER; or a policy refuses it)
     }
-    if (!ok) ok = CreateProcessW(app, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    if (!ok) ok = create_child(app, wcmd, dir, &si, handles, nhandles, false, &pi) == 0;
+    if (!ok) ok = CreateProcessW(app, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, dir, &si, &pi);
     if (!ok) fprintf(stderr, "[plat] could not start %s (error %lu)\n", argv[0], GetLastError());
     CloseHandle(log);
+    if (hin) CloseHandle(hin);
     if (!ok) return 0;
     // A separate job per helper: cancelling one compiler also stops its children immediately,
     // without killing the other compilation jobs. Handles close on app exit as well.
@@ -833,12 +883,20 @@ static PlatProc spawn_child(const char *const argv[], const char *log_path, bool
 }
 
 PlatProc plat_spawn(const char *const argv[], const char *log_path, bool append_log) {
-    return spawn_child(argv, log_path, append_log, NULL);
+    return spawn_child(NULL, argv, log_path, append_log, NULL, NULL);
+}
+
+PlatProc plat_spawn_in(const char *cwd, const char *const argv[], const char *log_path, bool append_log) {
+    return spawn_child(cwd, argv, log_path, append_log, NULL, NULL);
+}
+
+PlatProc plat_spawn_stdin(const char *const argv[], const char *log_path, bool append_log, const char *stdin_path) {
+    return spawn_child(NULL, argv, log_path, append_log, NULL, stdin_path);
 }
 
 PlatProc plat_spawn_no_cfg(const char *const argv[], const char *log_path, bool append_log, unsigned long *error) {
     unsigned long e = 0;
-    PlatProc p = spawn_child(argv, log_path, append_log, &e);
+    PlatProc p = spawn_child(NULL, argv, log_path, append_log, &e, NULL);
     if (error) *error = e;
     return p;
 }
@@ -990,4 +1048,4 @@ bool plat_onedrive_synced(const char *dir) {
 }
 
 // End the process at once, skipping DLL teardown (from an atexit handler, after flushing). Exit status 0.
-void plat_terminate(void) { publish_log(); TerminateProcess(GetCurrentProcess(), 0); }
+void plat_terminate(void) { crash_detect_clean_exit(); publish_log(); TerminateProcess(GetCurrentProcess(), 0); }

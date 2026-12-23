@@ -1,4 +1,5 @@
 #include <sys/mman.h>
+#include "../crash_detect.h"
 #include "paths.h"
 #include "settings.h"
 #include "gpu_caps.h"  // the upscaler this OS runs (gpu_caps_selected_*), one owner with the menu
@@ -1520,6 +1521,7 @@ void renderer_save_texture_alpha(id<MTLTexture> tex, const char *path) {
     LOG("[metal] saved alpha %s (%lux%lu, max %u)\n", path, (unsigned long)w, (unsigned long)h, amax);
 }
 static float g_shot_crop[4] = {0, 0, 1, 1};  // presented crop of the current frame (screenshots match it)
+const float *vk_shot_crop(void) { return g_shot_crop; }  // (menu.mm overlay_corner: the corner of the picture, not of the window)
 static float g_shot_frac[2] = {1, 1};        // the part of the game image its contents occupy (Dynamic: shots take that part)
 static bool g_save_upright;  // (set around saves of the window image: test shots under any name)
 void renderer_save_texture(id<MTLTexture> tex, const char *path) {
@@ -1867,7 +1869,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
                 g_window_shot_request[0] = 0;
             } else {
                 renderer_save_texture(shot_tex, getenv("LARECOMP_SHOT_PATH") ? getenv("LARECOMP_SHOT_PATH") : "build/window.png");
-                if (getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+                if (getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); crash_detect_clean_exit(); _exit(0); }
             }
             g_save_upright = false;
         }
@@ -1897,7 +1899,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         if (shot_from) mkdir("build/frames", 0755);
         snprintf(path, sizeof path, shot_from ? "build/frames/frame_%05llu.png" : "build/frame_%05llu.png", frame);
         save_png(b->tex, path);
-        if (getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        if (getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); crash_detect_clean_exit(); _exit(0); }
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;  // LARECOMP_FPS_INTERVAL=<s>: fps line period (default 2)
@@ -2007,6 +2009,14 @@ void *ui_metal_device(void) { return (__bridge void *)dev; }
 
 // Quitting, before exit() (the window closed): the render thread stops between items (no nextDrawable / present
 // any more), then the GPU finishes what it was given - before exit()'s handlers and destructors run under it.
+// This app's own VRAM for the benchmark overlay (runtime/bench_hud.c): the Metal backend does not track one, so 0 -
+// the overlay then prints the card-wide number when the platform exposes it, and "-" otherwise.
+uint64_t renderer_vram_own(void) { return 0; }
+
+// runtime/autocal.c's input: the Metal backend does not drive the calibration (nothing here calls autocal_frame), so the
+// first-run measurement never starts and the stored defaults are used.
+int renderer_display_hz(void) { return 0; }
+
 void backend_quit(void) {
     static atomic_flag once = ATOMIC_FLAG_INIT;
     if (atomic_flag_test_and_set(&once)) return;

@@ -1,4 +1,4 @@
-// [perf] summary (runtime/perfstat.c): percentiles and process memory. tools/test_perfstat.py.
+// [perf] summary (runtime/perfstat.c): percentiles and process memory. builder/crates/repotests/tests/ctests.rs.
 #include <math.h>
 #include <stdio.h>
 

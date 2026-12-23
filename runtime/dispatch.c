@@ -7,9 +7,10 @@
 
 #include "gamelib.h"
 #include "hle.h"
+#include "crash_detect.h"
 
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; } FnTable;
-static FnTable tables[2];
+static FnTable tables[5];  // main, sdk, a code mod's own module (SKY-90), subsdk0, subsdk1
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
 #define MAX_HLE 4096
@@ -117,10 +118,16 @@ void dispatch_init(void) {  // (after gamelib_load)
     uint64_t nm = *g->main_count, ns = *g->sdk_count;
     tables[0] = (FnTable){g->main_addrs, g->main_fns, nm, g->main_addrs[0], g->main_addrs[nm - 1]};
     tables[1] = (FnTable){g->sdk_addrs, g->sdk_fns, ns, g->sdk_addrs[0], g->sdk_addrs[ns - 1]};
+    uint64_t ne = g->extra_count ? *g->extra_count : 0;  // (a code mod's own module, SKY-90; none: an empty table, never matched)
+    tables[2] = ne ? (FnTable){g->extra_addrs, g->extra_fns, ne, g->extra_addrs[0], g->extra_addrs[ne - 1]} : (FnTable){0, 0, 0, 1, 0};
+    uint64_t n0 = g->subsdk0_count ? *g->subsdk0_count : 0;  // (the game's subsdk0; not generated: an empty table, never matched)
+    tables[3] = n0 ? (FnTable){g->subsdk0_addrs, g->subsdk0_fns, n0, g->subsdk0_addrs[0], g->subsdk0_addrs[n0 - 1]} : (FnTable){0, 0, 0, 1, 0};
+    uint64_t n1 = g->subsdk1_count ? *g->subsdk1_count : 0;  // (the game's subsdk1; not generated: an empty table, never matched)
+    tables[4] = n1 ? (FnTable){g->subsdk1_addrs, g->subsdk1_fns, n1, g->subsdk1_addrs[0], g->subsdk1_addrs[n1 - 1]} : (FnTable){0, 0, 0, 1, 0};
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {
-    for (int t = 0; t < 2; t++) {
+    for (int t = 0; t < 5; t++) {
         FnTable *ft = &tables[t];
         if (addr < ft->lo || addr > ft->hi) continue;
         uint64_t lo = 0, hi = ft->count;
@@ -199,10 +206,10 @@ const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
     static uint64_t n;
     static __thread char name[32];
     if (!byhost) {
-        uint64_t total = tables[0].count + tables[1].count, k = 0;
+        uint64_t total = tables[0].count + tables[1].count + tables[2].count + tables[3].count + tables[4].count, k = 0;
         uint64_t (*v)[2] = malloc(total * sizeof *v);
         if (!v) return NULL;
-        for (int t = 0; t < 2; t++)
+        for (int t = 0; t < 5; t++)
             for (uint64_t i = 0; i < tables[t].count; i++) {
                 v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
                 v[k++][1] = tables[t].addrs[i];
@@ -252,12 +259,27 @@ static void print_guest_objects(const Cpu *c) {
     }
 }
 
-void rt_fatal_trace(void) {
+// One crash is reported, the first. Another thread that stumbles over the same damage meanwhile waits for the end here
+// (its report would be mixed into the first one's); a crash inside the report itself ends the process at once.
+static void crash_enter(void) {
+    static __thread char me;
+    static char *volatile owner;
+    char *none = NULL;
+    if (__atomic_compare_exchange_n(&owner, &none, &me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    if (none == &me) {
+        signal(SIGABRT, SIG_DFL);
+        abort();
+    }
+    for (;;) sleep(1);
+}
+
+static void __attribute__((noreturn)) fatal_report(void) {
     rt_fatal_timeout_arm(30);  // issue #19: the modal crash dialog must not keep a dead process alive
     fprintf(stderr, "host backtrace (guest functions are f_<addr>):\n");
     plat_print_backtrace();
     Cpu *c = kernel_current_cpu();
     if (c) {
+        rt_crash_regs(c->x);
         fprintf(stderr, "guest: sp=%llx lr=%llx\n", c->sp, c->x[30]);
         for (int i = 0; i < 31; i += 4)
             fprintf(stderr, "  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx\n", i, c->x[i], i + 1,
@@ -272,6 +294,12 @@ void rt_fatal_trace(void) {
     // our crash handler also catches SIGABRT: without this abort() re-entered it forever (a 5 GB log)
     signal(SIGABRT, SIG_DFL);
     abort();
+}
+
+void rt_fatal_trace(void) {
+    crash_enter();
+    crash_detect_crash(rt_crash_line(), 0, 0, 0);
+    fatal_report();
 }
 
 void rt_udf(Cpu *c, uint64_t pc) {
@@ -353,13 +381,23 @@ bool rt_fault_watch(uint64_t fa, uint64_t pc) {
 }
 
 void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {
+    crash_enter();
+    crash_detect_crash(what, fa, pc, lr);
     rt_crash_fault(what, fa, pc);
     uint64_t po = 0, lo = 0;
     const char *ps = host_sym(pc, &po), *ls = host_sym(lr, &lo);
     fprintf(stderr, "\n*** %s accessing %#llx\n    host pc %llx (%s+%llx)\n    host lr %llx (%s)\n", what,
             (unsigned long long)fa, (unsigned long long)pc, ps ? ps : "?", (unsigned long long)po,
             (unsigned long long)lr, ls ? ls : "?");
-    rt_fatal_trace();
+    char at[200];
+    char module[512] = "?";
+    if (!ps && plat_module_name(pc, module, sizeof module)) {  // (a library's own function without a public name)
+        const char *a = strrchr(module, '/'), *b = strrchr(module, '\\');
+        ps = a > b ? a + 1 : b ? b + 1 : module;
+    }
+    snprintf(at, sizeof at, "%s+%llx", ps ? ps : module, (unsigned long long)po);
+    crash_detect_at(at);
+    fatal_report();
 }
 
 void crash_handler_install(void) { plat_crash_handler_install(); }

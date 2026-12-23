@@ -1,0 +1,13 @@
+[fshash] h1
+[draw] count x count 12 count 4 | rt 3 ↯tgt
+[draw] | rt x bad | rt 9 good count 2
+[draw] | rt 5  count 8
+
+[fshash]
+[draw] count 99999999999999999999
+[draw] | rt 1 a	b count 0
+[fshashX] zz
+[draw]
+[draw]
+[draw] | rt 7 é count 1[draw] | rt 1 a count 007
+[draw] | rt 2 a count 000

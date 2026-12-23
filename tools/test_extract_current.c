@@ -1,4 +1,4 @@
-// When the launcher keeps an existing extraction (runtime/ui/extract_current.h). tools/test_extract_current.py.
+// When the launcher keeps an existing extraction (runtime/ui/extract_current.h). builder/crates/extractor/tests/extract_current.rs.
 #include <stdio.h>
 
 #include "ui/extract_current.h"

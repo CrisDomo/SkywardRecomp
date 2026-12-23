@@ -1,18 +1,23 @@
-# Native Windows ARM64 CI: builds and packages the complete player-facing ZIP on a real ARM64 GitHub-hosted runner.
-# Deliberately workflow_dispatch-only while it is being validated: x64 ci.yml/release*.yml are untouched.
+# Native Windows ARM64: builds and packages the complete player-facing ZIP on a real ARM64 GitHub-hosted runner.
+# release-auto.yml calls this for a release's ARM64 zip; by hand (Run workflow) it is the ARM64 check of a branch.
 # This does NOT prove gameplay. It proves build/package/architecture correctness; game code is built by the player
 # from their own game files, and no Nintendo files are ever downloaded, built or shipped here.
 name: CI (Windows ARM64)
 
 on:
   workflow_dispatch:
-  # Add push/pull_request triggers only after the first successful native run.
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to build'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-arm64-${{ github.ref }}
+  group: ci-arm64-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +34,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Verify native ARM64 host
         shell: pwsh
@@ -64,7 +71,7 @@ jobs:
         shell: msys2 {0}
         run: |
           pacman -Syuu --noconfirm
-          pacman -S --needed --noconfirm make git python pkgconf nasm curl tar xz unzip zip diffutils mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-sdl3 mingw-w64-clang-aarch64-vulkan-headers mingw-w64-clang-aarch64-vulkan-loader mingw-w64-clang-aarch64-vulkan-memory-allocator mingw-w64-clang-aarch64-vulkan-validation-layers mingw-w64-clang-aarch64-shaderc mingw-w64-clang-aarch64-spirv-headers mingw-w64-clang-aarch64-spirv-tools mingw-w64-clang-aarch64-libarchive mingw-w64-clang-aarch64-capstone mingw-w64-clang-aarch64-unicorn
+          pacman -S --needed --noconfirm make git pkgconf nasm curl tar xz unzip zip diffutils mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-rust mingw-w64-clang-aarch64-sdl3 mingw-w64-clang-aarch64-vulkan-headers mingw-w64-clang-aarch64-vulkan-loader mingw-w64-clang-aarch64-vulkan-memory-allocator mingw-w64-clang-aarch64-shaderc mingw-w64-clang-aarch64-spirv-headers mingw-w64-clang-aarch64-spirv-tools mingw-w64-clang-aarch64-libarchive mingw-w64-clang-aarch64-meson mingw-w64-clang-aarch64-ninja
 
       # MSYS2 ships clang, clang++, clang-cpp and clang-cl as hardlinks of one file, and LLVM takes the driver mode from
       # the name GetModuleFileNameW returns, which can be another link's: a bare clang then compiled C as C++
@@ -72,47 +79,48 @@ jobs:
       # (clang-cl is then the last name left on the original file; replacing it failed with "Permission denied")
       - name: Separate the clang drivers
         run: for n in clang clang++ clang-cpp; do f=$MINGW_PREFIX/bin/$n.exe; cp "$f" "$f.new"; mv -f "$f.new" "$f"; done
-      - uses: actions/setup-python@v5
-        id: py
-        with:
-          python-version: '3.12'
-          architecture: arm64  # (the image's own py -3.12 is x64 under emulation)
-      - name: Host Python (ARM64) for the PyInstaller helpers
-        shell: pwsh
-        run: |
-          $py = '${{ steps.py.outputs.python-path }}'
-          & $py -c "import platform,struct; print('python', platform.python_version(), 'arch', platform.machine(), 'ptr', struct.calcsize('P')*8)"
-          & $py -c "import platform; raise SystemExit(0 if platform.machine().lower() in ('arm64','aarch64') else 1)"
-          if ($LASTEXITCODE -ne 0) { throw "Python is not ARM64" }
-          "PY=$($py -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Append
-
       - name: Toolchain versions
         run: |
           uname -a
           clang --version | head -2
-          python3 --version
+          cargo --version
           echo "MSYSTEM=$MSYSTEM"
 
       - name: Download and verify ARM64 Zig 0.17.0
         run: |
           env ZIG_TARGET=aarch64-windows bash tools/fetch_zig.sh
-          python3 tools/arm64_pe_audit.py --file build/zig/zig.exe
+          cargo run -q --release --locked --manifest-path builder/Cargo.toml -p skyward-tools -- arm64-pe-audit --file build/zig/zig.exe
           build/zig/zig.exe version
 
+      - name: Deps cache
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/deps-win-aarch64
+            !build/deps-win-aarch64/src
+          key: deps-windows-arm64-${{ hashFiles('tools/build_deps_windows_arm64.sh') }}
       - name: LGPL FFmpeg ARM64 dependency prefix
         run: make ARCH=aarch64 deps-windows
+      - uses: actions/cache/save@v4
+        if: steps.deps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/deps-win-aarch64
+            !build/deps-win-aarch64/src
+          key: ${{ steps.deps.outputs.cache-primary-key }}
 
       - name: Build the ARM64 app
         run: make ARCH=aarch64 DEPS="$PWD/build/deps-win-aarch64" -j"$(nproc)" build/skywardrecomp.exe  # (the LGPL FFmpeg from the ARM64 deps)
       - name: ARM64 app architecture
-        run: python3 tools/arm64_pe_audit.py --file build/skywardrecomp.exe
+        run: cargo run -q --release --locked --manifest-path builder/Cargo.toml -p skyward-tools -- arm64-pe-audit --file build/skywardrecomp.exe
 
-      - name: Build ARM64 PyInstaller helpers
-        run: make ARCH=aarch64 RANDO_PY="$PY" gen-helper extract-helper
+      - name: Build ARM64 helpers
+        run: make ARCH=aarch64 gen-helper extract-helper
       - name: Helper architecture
         run: |
-          python3 tools/arm64_pe_audit.py --file build/helper/skywardgen/skywardgen.exe
-          python3 tools/arm64_pe_audit.py --file build/helper/skywardextract/skywardextract.exe
+          cargo run -q --release --locked --manifest-path builder/Cargo.toml -p skyward-tools -- arm64-pe-audit --file build/helper/skywardgen/skywardgen.exe
+          cargo run -q --release --locked --manifest-path builder/Cargo.toml -p skyward-tools -- arm64-pe-audit --file build/helper/skywardextract/skywardextract.exe
       - name: Generator smoke test (no game files)
         run: build/helper/skywardgen/skywardgen.exe --help >/dev/null
 
@@ -120,7 +128,7 @@ jobs:
         run: make ARCH=aarch64 dist
 
       - name: Package architecture audit
-        run: python3 tools/arm64_pe_audit.py build/dist/SkywardRecomp-aarch64 --report build/dist/arm64-package-report.txt
+        run: cargo run -q --release --locked --manifest-path builder/Cargo.toml -p skyward-tools -- arm64-pe-audit build/dist/SkywardRecomp-aarch64 --report build/dist/arm64-package-report.txt
 
       - name: Package smoke test (shipped zig + generator, no game files)
         run: bash tools/smoke_package.sh build/dist/SkywardRecomp-aarch64
@@ -134,12 +142,11 @@ jobs:
           $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($zip.Name)" | Set-Content -Path build/dist/SHA256SUMS.txt
           $manifest = [ordered]@{
-            commit        = "${{ github.sha }}"
+            commit        = "$(git rev-parse HEAD)"
             runner        = "windows-11-arm"
             host_arch     = $env:PROCESSOR_ARCHITECTURE
             zig_version   = & .\build\zig\zig.exe version
             zig_sha256    = "0a59d91fa1cb40cf068e9b0954434ce973500c7a2ea749f1e01af62cdab52d26"
-            python        = (py -3.12 -c "import platform;print(platform.python_version())")
             compiler      = (clang --version | Select-Object -First 1)
             package       = $zip.Name
             package_sha256 = $hash
@@ -152,13 +159,13 @@ jobs:
       - name: Upload ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: skywardrecomp-windows-arm64
+          name: windows-arm64
           path: |
             build/dist/*-windows-aarch64.zip
-            build/dist/SHA256SUMS.txt
             build/dist/arm64-package-report.txt
             build/dist/arm64-build-manifest.json
           if-no-files-found: error
+          compression-level: 0  # (already compressed)
 
       - name: Runtime status
         shell: pwsh

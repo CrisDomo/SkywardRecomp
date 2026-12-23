@@ -5,7 +5,7 @@
 // sections it edits). Comments, unknown keys, blank lines and ordering survive,
 // because the user's own preset files must never lose data to a save.
 //
-// Header-only and dependency-free so tools/test_preset_patch.py can compile and
+// Header-only and dependency-free so builder/crates/repotests/tests/native_tests.rs can compile and
 // check it on its own.
 #pragma once
 

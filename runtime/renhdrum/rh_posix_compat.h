@@ -92,6 +92,10 @@ static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     }
     if (h->joined) return WAIT_OBJECT_0;
     int r;
+#ifdef __ANDROID__
+    // Bionic has no pthread_timedjoin_np; Android joins this bridge thread synchronously.
+    r = pthread_join(h->thread, NULL);
+#else
     if (ms == INFINITE) {
         r = pthread_join(h->thread, NULL);
     } else {
@@ -102,6 +106,7 @@ static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
         if (at.tv_nsec >= 1000000000L) at.tv_sec++, at.tv_nsec -= 1000000000L;
         r = pthread_timedjoin_np(h->thread, NULL, &at);
     }
+#endif
     if (r != 0) return WAIT_TIMEOUT;  /* (timed out, or joining itself: the bridge treats both as "did not stop") */
     h->joined = 1;
     return WAIT_OBJECT_0;

@@ -33,6 +33,7 @@
 #include "../prompt_mouse.h"
 #include "../settings.h"
 #include "assets/prompt_icons_data.h"
+#include "glyph_roles.h"
 #include "ss_tpl.h"
 #include "tegra.h"
 
@@ -41,7 +42,10 @@
 #include "../../third_party/imgui/imstb_truetype.h"
 
 enum { K_RGBA8, K_RG8 };  // (K_RG8: SS's IA8 glyphs, R = intensity, G = alpha)
-enum { R_A = 1, R_B, R_X, R_Y, R_L, R_R, R_ZL, R_ZR, R_PLUS, R_MINUS, R_RSTICK };
+// Roles: runtime/nvn/glyph_roles.h, shared with tools/glyph_coverage.c (which checks this table against every Layout
+// archive, so a glyph the game draws but this file does not know is reported instead of shipped)
+enum { R_A = GLYPH_A, R_B = GLYPH_B, R_X = GLYPH_X, R_Y = GLYPH_Y, R_L = GLYPH_L, R_R = GLYPH_R, R_ZL = GLYPH_ZL,
+       R_ZR = GLYPH_ZR, R_PLUS = GLYPH_PLUS, R_MINUS = GLYPH_MINUS, R_RSTICK = GLYPH_RSTICK };
 // Ref.bhl of SS's glyphs: data is the decoded image (rows, no padding); the upload is deswizzled to compare, as the
 // padding of its GOBs holds whatever the memory held before
 #define BHL_LINEAR 0xFF
@@ -117,19 +121,6 @@ static uint8_t *read_all(const char *rel, size_t *len) {  // (the game's own fil
 
 static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
-// The role of a glyph texture by name (SS's TPL glyphs in the Layout archives; no separate right-stick click glyph: _00.._06
-// are its tilt frames)
-static int role_of(const char *name) {
-    static const struct { const char *prefix; int role; } m[] = {
-        {"tr_aBtn_", R_A}, {"tr_bBtn_", R_B}, {"tr_xBtn_", R_X}, {"tr_yBtn_", R_Y}, {"tr_lBtn_", R_L}, {"tr_rBtn_", R_R},
-        {"tr_zlBtn_", R_ZL}, {"tr_zrBtn_", R_ZR}, {"tr_plusBtn_", R_PLUS}, {"tr_minusBtn_", R_MINUS},
-        {"tr_rStick_", R_RSTICK},
-    };
-    for (unsigned i = 0; i < sizeof m / sizeof *m; i++)
-        if (!strncmp(name, m[i].prefix, strlen(m[i].prefix))) return m[i].role;
-    return 0;
-}
-
 static void add_ref(int role, int kind, int srgb, uint32_t w, uint32_t h, uint32_t levels, const uint8_t *data, uint32_t size,
                     const char *name, uint32_t bhl) {
     for (int i = 0; i < g_nrefs; i++)  // (the archives share copies of the same textures)
@@ -146,7 +137,7 @@ static void add_ref(int role, int kind, int srgb, uint32_t w, uint32_t h, uint32
 // SS: a Layout archive's glyph textures (timg/tr_*.tpl), decoded to what the game uploads
 static void on_ss_file(const char *path, const uint8_t *b, uint32_t size, void *u) {
     (void)u;
-    int role = strncmp(path, "timg/", 5) ? 0 : role_of(path + 5);
+    int role = strncmp(path, "timg/", 5) ? 0 : glyph_role_of(path + 5);
     uint32_t w, h, bpp;
     uint8_t *img;
     if (!role || ss_tpl_decode(b, size, &w, &h, &bpp, &img) < 0) return;

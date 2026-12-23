@@ -1,0 +1,11 @@
+[vk] t=1.0 frame 2850 60.0 fps max 20ms level F000 (10 draws, 2 skipped, 8 passes, wait 1ms, compile 0, x)
+noise before
+[vk] draws skipped: translation failure 4.5/s (bindless tex 2)
+
+[vk] t=1.0 frame 2900 50.0 fps max 40ms level F000 (10 draws, 0 skipped, 8 passes, wait 1ms, compile 0, x)
+[metal] t=0.5 frame 2910 55.5 fps max 24ms level F000 (4 draws, 1 skipped, 2 passes)
+translation failure 1.25/s
+[vk] t=1.0 frame 3210 59.0 fps max 18ms level F000 (12 draws, 3 skipped, 10 passes, wait 1ms, compile 3, x)
+[vk] draws skipped: translation failure 9.0/s
+[vk] t=1.0 frame 3570 61.0 fps max 26ms level OTHER (1 draws, 0 skipped, 1 passes, wait 1ms, compile 0, x)
+[vk] t=1.0 frame 3029 61.0 fps max 10ms level F000 (1 draws, 0 skipped, 1 passes, wait 1ms, compile 0, x)

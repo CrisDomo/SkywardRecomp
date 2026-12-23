@@ -1,5 +1,5 @@
 // Game-free probe for the ReShade FX compile path (runtime/nvn/vulkan/reshade/fx_compile, fx_preset, fx_files) over
-// the vendored parser. No Vulkan device: only the compiler and the preset parser run. Driven by tools/test_reshade_fx.py.
+// the vendored parser. No Vulkan device: only the compiler and the preset parser run. Driven by builder/crates/repotests/tests/reshade_fx.rs.
 //   fx_probe compile <shader root> <name.fx>   prints "technique N passes", "pass i tex samp", "texture NAME WxH"
 //   fx_probe preset <shader root> <preset.ini> resolves each technique the way fx_runtime does, prints "ok N" or the
 //                                              message it would show

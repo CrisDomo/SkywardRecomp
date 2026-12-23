@@ -8,7 +8,7 @@ const char *fsr_why_text(FsrWhy why)
     switch (why) {
     case FSR_OK:              return "available";
     case FSR_SWITCH_OFF:      return "LARECOMP_VK_FSR=0";
-    case FSR_NO_DLL:          return "AMD FidelityFX DLLs not found";
+    case FSR_NO_DLL:          return "AMD FidelityFX DLLs not found: put them beside the exe";
     case FSR_NO_ENTRYPOINTS:  return "AMD DLL lacks the FidelityFX API";
     case FSR_NO_EXTENSION:    return "no shaderFloat16 (FSR 4's compute shaders need it)";
     case FSR_UNSUPPORTED_GPU: return "AMD's loader lists no FSR 3.1 / 4 upscaler for this GPU";

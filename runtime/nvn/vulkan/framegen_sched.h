@@ -1,6 +1,6 @@
 // The frame-generation scheduler (plan todo 10): the mode (Off / Auto / Fixed), the multiplier the maker and the
 // present slots allow, the idle release, and the frame pacing rules, in a pure core that needs no Vulkan
-// (tools/test_framegen_sched.py compiles tools/test_framegen_sched.c against this header alone), and a thin Vulkan
+// (builder/crates/repotests/tests/ctests.rs compiles tools/test_framegen_sched.c against this header alone), and a thin Vulkan
 // side in framegen_sched.c that owns the maker's resources and hands its made frames to the presenter.
 //
 // Invariants, all of them checked by the pure core or by the presenter it drives:
@@ -119,8 +119,9 @@ static inline FrameGenPlan framegen_plan(FrameGenState *st, const FrameGenReques
             st->last_setting = setting, st->last_multiplier = 1, st->last_display_hz = r->display_hz;
             return p;
         }
-        // As many window images as the display fits between two game frames (rounded).
-        want = (r->display_hz + r->game_hz / 2) / r->game_hz;
+        // As many window images as the display fits between two game frames, rounded down: a present cadence over the
+        // display's refresh (90 fps on 144 or 240 Hz, rounded up) falls behind every vblank (presents late, uneven).
+        want = r->display_hz / r->game_hz;
         if (want < 2) {
             p.why = "no refresh headroom (the game runs at 60 Hz)";
             p.reset = had_prev && (setting != st->last_setting || r->display_hz != st->last_display_hz ||
@@ -289,7 +290,7 @@ uint32_t framegen_sched_record(VkCommandBuffer cb, VkImage color, VkImageView co
 void framegen_sched_note_present(bool recorded);
 // While a maker runs the swapchain must present in FIFO (never MAILBOX dropping made frames). Asks with the current
 // display refresh, so create_swapchain/present_mode can decide before the first frame.
-bool framegen_sched_wants_wait_present(int display_hz);
+bool framegen_sched_wants_wait_present(int game_hz, int display_hz);
 // The maker in use ("AMD FSR 3.1"), or "" when none can run. For the log and the menu row (todo 13).
 const char *framegen_sched_maker(void);
 // True once the maker probe has run, so the menu can tell "cannot run" from "not asked yet".

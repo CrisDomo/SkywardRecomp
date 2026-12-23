@@ -1,5 +1,5 @@
 // Moving the data folder (runtime/paths.c rt_data_move / rt_data_use / rt_data_target), one step per run so a run can
-// be killed partway (tools/test_data_move.py drives it). Run from a folder without extracted/, with
+// be killed partway (builder/crates/repotests/tests/data_tests.rs drives it). Run from a folder without extracted/, with
 // LARECOMP_DATA_HOME=<scratch home>:
 //   test_data_move root                     the data folder this start uses (finishes what a cut-off move left)
 //   test_data_move target <picked>          what the start screen would offer for that folder
@@ -20,6 +20,8 @@
 
 // (the platform file's crash handling, never reached here)
 void rt_crash_explain(char *out, size_t n, const char *log_path) { (void)log_path; if (n) out[0] = 0; }
+bool crash_detect_say(const char *text) { (void)text; return false; }
+void crash_detect_clean_exit(void) {}
 bool rt_fault_watch(uint64_t a, uint64_t pc) { (void)a, (void)pc; return false; }
 uint64_t g_fault_lr;  // (dispatch.c's: the platform handler stores the faulting link register here)
 void rt_fault_report(const char *what, uint64_t a, uint64_t pc, uint64_t lr) {

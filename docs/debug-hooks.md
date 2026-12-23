@@ -99,14 +99,25 @@ Comma-separated entries, each starting with a frame:
 |---|---|---|
 | `LARECOMP_PROMPTS` | `xbox`, `playstation`, `nintendo`, other = auto | Force the button icon style. |
 | `LARECOMP_MENU_AT` | frame | Open the overlay menu at that frame. |
-| `LARECOMP_MENU_TAB` | tab number | The tab the overlay menu opens on (0 Video, 1 Audio, 2 Cheats, 6 General, 8 Controls, 9 Quit, 10 Saves, 11 Mods). |
+| `LARECOMP_MENU_TAB` | tab number | The tab the overlay menu opens on (0 Video, 1 Audio, 2 Cheats, 6 General, 8 Controls, 9 Quit, 10 Saves, 11 Mods, 16 Randomizer). |
 | `LARECOMP_RESHADE` | preset file | Select that ReShade preset (a `.ini` name in `reshade/presets/`) at the first presented frame, as the Visuals page would, so scripted runs can test post-processing. It also becomes the saved choice, overriding whatever the player had. Ray-traced presets and the depth they need: [reshade-raytracing.md](reshade-raytracing.md). |
 | `LARECOMP_RESHADE_PRE_UI` | `0` | Grade the presented picture (the game image with its HUD and menus) instead of grading the game image before its UI. |
+| `LARECOMP_RESHADE_GAME_PALETTE` | `0` | Stop reading the game's palette for ReShade's `skyward_palette` sources (effects then use their own distances). |
 | `LARECOMP_FONT` | font file | Use this file for the system fonts the game asks for (.ttf, .otf, .ttc, .bfttf). |
 
 ## Logging and diagnostics
 
 All of these write to the log (`skywardrecomp.log` in the data folder, or the run's redirected output).
+
+**Crashes.** A running app keeps a journal, `<data folder>/crash/run-<pid>.txt`: version, log file, the stage and the RAM
+cheats as they change (H hearts, R rupees, S stamina, L Loftwing charges, W Charged Skyward Strike, M Moonjump), and a
+`step` before calls into other people's code that may not return. A crash adds the signal or exception, its addresses and
+the game function (`at f_700026f958+373e`: the same for every player). An ordinary exit removes the file; the next start
+logs what a run that ended otherwise left (`[crash] the last run did not end normally: ...`) and keeps it as
+`crash/last-crash.txt`. The crash dialog is shown by a second process of the app (`--crash-helper`, about 50 MB), so the
+crashed one ends at once; it can start the app again, also without file mods, cheats and DLSS. Code:
+`runtime/crash_detect.c` (the crash path), `builder/crates/runtime/src/crash_watch.rs` (journal, helper),
+`runtime/crash_class.c` (what kind of crash it is).
 
 | Variable | Values | What it does |
 |---|---|---|
@@ -114,6 +125,12 @@ All of these write to the log (`skywardrecomp.log` in the data folder, or the ru
 | `LARECOMP_LOG_HITCH_MS` | ms | Log every gap between presents longer than this. |
 | `LARECOMP_SLOW_FRAME_MS` | ms | Log a `[slow]` line for frames slower than this, with what the renderer did (default 50, 0 off). |
 | `LARECOMP_SLOW_FRAME_LOADS` | 1 | With `LARECOMP_SLOW_FRAME_MS`: also give the frames of a load (not in play, or within 2 s of a level change) their `[slow] ... (load)` line, with what the renderer did. They share the 20 lines a minute; without it they are only counted. |
+| `LARECOMP_CRASH_HELPER` | 0 / 1 | Start the crash helper or not. Default: only when the app writes a log file (not from a terminal). |
+| `LARECOMP_CRASH_HELPER_ANSWER` | `close`, `restart`, `safe` | (Test) No dialog: its text goes to `<journal>.shown` and that button is pressed. |
+| `LARECOMP_CORE_DUMP` | 1 | Linux: leave a core dump although the helper reports the crash (writing one takes half a minute). |
+| `LARECOMP_SAFE_START` | 1 | Start without file mods, cheats and DLSS (what the crash dialog's "Restart without mods and cheats" sets). |
+| `LARECOMP_WARP_LIST` | file | The stage audit (1.0.1): once a save is loaded, go to each `STAGE room layer entrance [night]` line of the file with the game's own `triggerEntrance` and walk around there. Logs `[warp]` lines. |
+| `LARECOMP_WARP_STEP` | frames | How long to stay in each place (default 600). |
 | `LARECOMP_HANG_DUMP` | seconds | Write a `[hang]` dump when the game or renderer is stuck this long (default 30, 0 off). |
 | `LARECOMP_LOG_FILES` | 1 | Log each game file read. |
 | `LARECOMP_LOG_INTERVAL` | 1 | Log each change of the game's present interval (its 60 / 30 fps mode). |
@@ -166,6 +183,7 @@ These work on both Metal and Vulkan unless noted.
 | `LARECOMP_MTL_COUNTER` | `cpu` | Give the game's GPU timing counters the host clock only. |
 | `LARECOMP_SYNC_SUBMIT` | 1 | Wait for the GPU after each command list submit (old behaviour). |
 | `LARECOMP_ASYNC_SHOTS` | `from,every,count` | Save game frames without stalling, to `build/aframes/`. |
+| `LARECOMP_MTL_STATE_CACHE` | 0 | Every draw sends all of its state to the encoder, as before `runtime/nvn/mtl_state.h` (A/B test: picture and CPU time). The `[metal]` stats line counts the calls (`encoder sent / kept`) and new upload rings (`new rings`: 0 once the game runs). |
 
 ## Vulkan
 
@@ -193,14 +211,16 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_VK_COUNTER` | `cpu`, `frozen`, `legacy` | How the game's GPU timing counters are filled. |
 | `LARECOMP_VK_PROF` | 1 | Log time per present stage. |
 | `LARECOMP_GPUPROF_AT` | `frame,frame,...` | Log a GPU pass profile of those frames. |
+| `LARECOMP_GPUPROF_RANGE` | `first,count` | The same GPU marks on `count` consecutive frames from `first`, pooled into one table: frame total p50/p95, then per pass p50/p95/max and how many frames it appeared in, worst first. Use this, not `_AT`: one frame's rows move several-fold between runs (0.80 -> 5.39 ms total on the same frame), so a single frame cannot carry a performance claim. Pairs with `fps = unlocked` in the settings file (the test harness otherwise pins 60) and with a played scene rather than a menu. Add `LARECOMP_GPUPROF_SUBMITS=1` when the claim is about one pass: it gives each submission its own closing mark, so the wait for it (fence, queue) is a row of its own instead of being absorbed by the last pass of the chunk (without it a 64x64 pass read 0.908 ms p50; with it no pass passed 0.145 ms and the waits row carried p95 1.179 ms). Those marks are timestamps at ALL_COMMANDS and cost ~0.13 ms a frame, so quote absolute totals from a run without them. |
 | `LARECOMP_LOG_SKIPS` | 0 / 1 | Log skipped draws and dispatches and why. |
 | `LARECOMP_VK_DEVLOST_TRACE` | 0 / 1 | Log the steps before a device lost. |
-| `LARECOMP_VK_JITTER` | 0 / 1 | Jitter the scene camera by a sub-pixel each frame (`runtime/nvn/temporal.h`), when the game renders below the output size. For a temporal upscaler that accumulates frames; none reads it yet, so alone it shimmers. The Y sign follows the window origin (`temporal_jitter_camera`): `tools/test_temporal.py` checks the math, the game does not. |
+| `LARECOMP_VK_JITTER` | 0 / 1 | Jitter the scene camera by a sub-pixel each frame (`runtime/nvn/temporal.h`), when the game renders below the output size. For a temporal upscaler that accumulates frames; none reads it yet, so alone it shimmers. The Y sign follows the window origin (`temporal_jitter_camera`): `builder/crates/repotests/tests/ctests.rs` checks the math, the game does not. |
 | `LARECOMP_VK_MOTION` | 0 / 1 | Motion vectors: the last world draw's camera and depth, reprojected into post image 5 (`motion_run`, `runtime/nvn/vulkan/exec.c`). The temporal FSR engine reads image 5 when the FSR row is selected. Logs `[motion]` lines on each change: `reset: <reason>`, or `running`. The Y sign and the reset rules are not checked in game. |
-| `LARECOMP_VK_FSR` | 0 / 1 | Optional AMD FSR 3.1 / 4 temporal upscaler (`=0` hides the Video tab row). The DLLs are found in `LARECOMP_VK_FSR_DIR`, then beside the exe, then (Linux) in the data folder's `fsr/`, where the start screen's **Install FSR 4** puts the native library; the Windows x64 release ships them (`tools/fetch_fsr.sh`). Logs `[temporal]` lines with the chosen engine or the reason it cannot run. |
-| `LARECOMP_FSR_INSTALL` | 1 | Linux x86-64 start screen: install the native FSR 4 at the first frame, as if **Install FSR 4** had been pressed (only while the library is the missing piece). Logs `[launcher] fsr:` lines. |
+| `LARECOMP_VK_FSR` | 0 / 1 | Optional AMD FSR 3.1 / 4 temporal upscaler (`=0` hides the Video tab row). The DLLs are found in `LARECOMP_VK_FSR_DIR`, then beside the exe, then in the data folder's `fsr/` (Linux's **Install FSR 4** puts the native library there; Windows players download AMD's DLLs themselves). Logs `[temporal]` lines with the chosen engine or the reason it cannot run. |
+| `LARECOMP_FSR_INSTALL` | 1 | x86-64 start screen: install FSR at the first frame (Windows: AMD's DLLs; Linux: the native FSR 4), as if the **Install** row had been pressed (only while the library is the missing piece). Logs `[launcher] fsr:` lines. |
+| `LARECOMP_DLSS_INSTALL` | 1 | Start screen (x86-64 Windows and Linux): download NVIDIA's DLSS files at the first frame, as if **Install DLSS / DLAA** had been pressed, on any GPU (tests the download and the checksums). |
 | `LARECOMP_FSR_LOCAL_DIR` | folder | With the install above (or the row): take `SkywardRecomp-fsr4-linux-x86_64.so` and `SHA256SUMS` from this folder instead of the release, so the checks and the install run without the network. |
-| `LARECOMP_VK_DLSS` | 0 / 1 | Optional NVIDIA DLSS / DLAA temporal upscaler (`=0` turns it off and skips NVIDIA's NGX entirely; `=1` starts NGX even when DLSS is not the chosen upscaler, which otherwise starts it only for DLSS / DLAA / auto and applies a new choice at the next start). If an NGX call never returns (the game died inside NVIDIA's code), the next start leaves a note `dlss_ngx.crashed` in the data folder and keeps NGX off until the NVIDIA driver changes; `=1` tries it anyway, and a run that gets through clears the note. The runtime (`nvngx_dlss.dll`) is found in `LARECOMP_VK_DLSS_DIR`, then beside the exe (and its `ngx/` folder), then in the data folder; the x86-64 releases ship it (`tools/fetch_ngx.sh`), next to the exe. NVIDIA's NGX core (`_nvngx.dll`) comes from the driver (System32, its registered folder, or the DriverStore package that holds it) and is added to the DLL search path before NGX starts. Logs `[temporal] dlss` lines naming each folder searched and the reason DLSS cannot run. |
+| `LARECOMP_VK_DLSS` | 0 / 1 | Optional NVIDIA DLSS / DLAA temporal upscaler (`=0` turns it off and skips NVIDIA's NGX entirely; `=1` starts NGX even when DLSS is not the chosen upscaler, which otherwise starts it only for DLSS / DLAA / auto and applies a new choice at the next start). If an NGX call never returns (the game died inside NVIDIA's code), the next start leaves a note `dlss_ngx.crashed` in the data folder and keeps NGX off until the NVIDIA driver changes; `=1` tries it anyway, and a run that gets through clears the note. The runtime (`nvngx_dlss.dll`) is downloaded by the player and found in `LARECOMP_VK_DLSS_DIR`, then beside the exe (and its `ngx/` folder), then in the data folder. NVIDIA's NGX core (`_nvngx.dll`) comes from the driver (System32, its registered folder, or the DriverStore package that holds it) and is added to the DLL search path before NGX starts. Logs `[temporal] dlss` lines naming each folder searched and the reason DLSS cannot run. |
 | `LARECOMP_WRITE_TRACKING` | 0 | Linux: turn off write tracking of guest memory. |
 
 ## Frame pacing and performance
@@ -220,7 +240,7 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_THREAD_QOS` | 0 | macOS: don't raise game threads' QoS class. |
 
 To compare two builds, copy `build/` (exe plus game library) to `build_a/` and `build_b/` and run
-`python tools/perf_sweep.py ab build_a/skywardrecomp.exe build_b/skywardrecomp.exe [rooms] [rounds]`. It runs one
+`skytools perf-sweep ab build_a/skywardrecomp.exe build_b/skywardrecomp.exe [rooms] [rounds]`. It runs one
 warm-up of each (thrown away), then A,B,A,B on the first rooms of `build/sweep_targets.json` with a fresh save each run,
 and `build/sweep/ab.txt` gets the median of the per-run minimum fps per room. A room that was still compiling shaders
 in a run is left out of that run. Run a build against a copy of itself first: that spread is the noise floor, and a
@@ -255,6 +275,7 @@ These came with the frame-generation work. `LARECOMP_INTERP` (`on` / `off` / `me
 | `LARECOMP_INTERP_FAIL` | `1` | Test hook: every frame-generator record fails, so the fallback can be exercised on a real run. One line in the log, then the real frame is presented. |
 | `LARECOMP_HUD_CENSUS` | `1` | Diagnostic: logs every draw after the last world draw for 60 frames, then prints `[hud] verdict: SEPARABLE` or `NOT-SEPARABLE`. Off by default and no rendering change while off. |
 | `LARECOMP_HUD_CENSUS_SHOT` | frame number | With the census on, also writes `build/hud_pre.png`: the picture copied at the classified boundary, so it can be compared with a normal `LARECOMP_WINDOW_SHOT`. |
+| `LARECOMP_LOG_HUD` | frame number | Diagnostic for the "HUD at screen edges" setting: logs every boxed UI draw of that frame as `[hud] play pane x ... -> box ...` (`menu` when the frame is a menu screen). Only while the setting is on and the window is wider than 16:9. |
 | `LARECOMP_ACTOR_CENSUS` | `1` | Diagnostic: logs which world-draw families carry a per-object (non-camera) matrix block, then prints `[actor] verdict: FEASIBLE` or `CAMERA-ONLY`. Decides whether per-object motion vectors are possible at all. |
 
 Narrow one-off probes (memory dumps and watches at fixed addresses, single-shader skips, per-feature tuning, menu

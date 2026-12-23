@@ -27,8 +27,6 @@ ShaderInfo *slow_translate(const uint8_t *code, size_t max_size, int stage, cons
     return r;
 }
 
-uint64_t slow_shader_build_ns(void) { return GET(pipe_ns) + GET(prog_ns) + GET(tr_ns); }
-
 typedef struct {
     uint64_t pipes, pipe_ns, hits, progs, prog_ns, tr, tr_ns, uploads, up_bytes, hashes, imports, submits, wait_ns, rcpu, gcpu;
     uint64_t rqw, blocked, present;  // (the game thread's own: waits for the render thread, vsync / pacer waits, presents)

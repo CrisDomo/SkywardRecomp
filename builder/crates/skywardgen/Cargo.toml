@@ -1,0 +1,16 @@
+[package]
+name = "skywardgen"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "skywardgen"
+path = "src/main.rs"
+
+[dependencies]
+skyward-sem = { path = "../sem" }
+skyward-cfg = { path = "../cfg" }
+skyward-image = { path = "../image" }
+skyward-lift = { path = "../lift" }
+skyward-a64 = { path = "../a64" }
+skyward-build-tools = { path = "../build-tools" }

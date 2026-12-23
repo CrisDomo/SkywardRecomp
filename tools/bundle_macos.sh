@@ -5,7 +5,7 @@
 # the player's machine (runtime/gamebuild.c): the generator helper (build/helper/skywardgen), the compiler
 # (build/zig, tools/fetch_zig.sh), the headers the code is compiled against (gamelib-src/), and the game package
 # extractor the start screen's "Set up Game" runs on a picked .nsp/.xci (build/helper/skywardextract: the .app has no
-# tools/extract.py to fall back on). Ad-hoc signed. No game files, game code or fonts: the
+# fallback extractor). Ad-hoc signed. No game files, game code or fonts: the
 # app keeps those in ~/Library/Application Support/<bundle id> (runtime/paths.h).
 # MACOS_MIN=<x.y>: LSMinimumSystemVersion, and every Mach-O inside must be built for it or older (else it fails and
 # lists them); without it the newest minimum found inside is used.
@@ -43,7 +43,7 @@ cp -R "$GEN_HELPER" "$C/Resources/skywardgen"
 cp -R "$EXTRACT_HELPER" "$C/Resources/skywardextract"
 cp -R "$ZIG" "$C/Resources/zig"
 mkdir "$C/Resources/gamelib-src"
-cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
+cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h runtime/codemods.h runtime/simd_ffi.c runtime/simd_ffi.h runtime/excl_ffi.c runtime/excl_ffi.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
    "$C/Resources/gamelib-src/"
 # the Finder / Dock icon set, made from the one 1024 px PNG the repo keeps (sips and iconutil ship with macOS)
 ICONSET=$(mktemp -d)/icon.iconset
@@ -55,13 +55,12 @@ done
 iconutil -c icns "$ICONSET" -o "$C/Resources/icon.icns"
 rm -rf "$(dirname "$ICONSET")"
 cp docs/icon/icon_1024.png "$C/Resources/icon.png"  # (bundled PNG; Dock icon comes from AppIcon.icns / Assets.car)
-cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf "$C/Resources/Baloo2-SemiBold.ttf"  # (start screen; OFL, README "License")
-cp third_party/fonts/Baloo2/OFL.txt "$C/Resources/Baloo2-OFL.txt"
+cp third_party/fonts/Baloo2/OFL.txt "$C/Resources/Baloo2-OFL.txt"  # (start screen font, inside the exe: runtime/ui/assets/fonts_data.h)
 cp third_party/fonts/DejaVu/DejaVuSans.ttf third_party/fonts/DejaVu/DejaVuSans-Bold.ttf "$C/Resources/"  # (last-resort fonts)
 cp third_party/fonts/DejaVu/LICENSE "$C/Resources/DejaVu-LICENSE.txt"
-cp third_party/fonts/MaterialDesignIcons/materialdesignicons-subset.ttf "$C/Resources/MaterialDesignIcons-subset.ttf"  # (launcher icons, Apache-2.0)
-cp third_party/fonts/MaterialDesignIcons/LICENSE "$C/Resources/MaterialDesignIcons-LICENSE.txt"
+cp third_party/fonts/MaterialDesignIcons/LICENSE "$C/Resources/MaterialDesignIcons-LICENSE.txt"  # (launcher icons, inside the exe)
 cp -R third_party/reshade_defaults "$C/Resources/reshade-defaults"  # (starter ReShade set, MIT; runtime/reshade_import.h reshade_import_seed)
+[ -f "$DEPS/dav1d-COPYING" ] && cp "$DEPS/dav1d-COPYING" "$C/Resources/dav1d-COPYING"  # (BSD-2-Clause: the AV1 decoder)
 
 # ---- dylibs: copy every non-system dependency, recursively; point all references at @rpath/<name>
 is_system() { case "$1" in /usr/lib/*|/System/*) return 0;; esac; return 1; }

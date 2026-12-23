@@ -1,0 +1,3 @@
+*** signal 11 (guest fault)
+signal [vk] t=1.0 frame 2850 30.0 fps max 99ms level F000 (1 draws, 0 skipped, 1 passes, wait 1ms, compile 0, x)
+[vk] t=1.0 frame 2870 90.5 fps max 15ms level F000 (1 draws, 0 skipped, 1 passes, wait 1ms, compile 0, x)

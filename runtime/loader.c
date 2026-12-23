@@ -3,8 +3,11 @@
 #include <string.h>
 
 #include "rt.h"
+#include "gamelib.h"
 
-Module g_modules[4];
+#include "codemods.h"  // codemods_nso_total (the subsdk pre-load gate below)
+
+Module g_modules[6];
 int g_nmodules;
 
 enum { DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
@@ -72,6 +75,7 @@ static void load_nso(Module *m, const char *path, uint64_t base) {
     free(raw);
     m->base = base;
     m->size = size;
+    m->total = (seg[2][1] + seg[2][2] + bss + 0xFFF) & ~0xFFFull;  // (4 KiB-rounded, the console loader's back-to-back layout)
     m->text_off = seg[0][1]; m->text_size = seg[0][2];
     m->ro_off = seg[1][1];   m->ro_size = seg[1][2];
     m->data_off = seg[2][1]; m->data_size = seg[2][2] + bss;
@@ -93,6 +97,61 @@ static void load_nso(Module *m, const char *path, uint64_t base) {
         }
     }
     LOG("loaded %-5s at %llx size %llx syms %llu\n", m->name, base, size, m->nsyms);
+}
+
+// Do two modules' console-loader footprints (4 KiB-rounded totals) collide? The commit size is rounded to
+// 16 KiB, so on the back-to-back layout (main's total ends exactly at SUBSDK0_BASE) a size-based check would
+// fatal on the overhanging page — totals are the basis (runtime/codemods.h codemods_nso_total).
+static bool modules_overlap(const Module *a, const Module *b) {
+    return a->base < b->base + b->total && b->base < a->base + a->total;
+}
+
+// Whether the game's own subsdk0/subsdk1 at `path` may be loaded at `base` — checked BEFORE load_nso
+// commits any memory. These two modules are optional (an extract may lack them, and the HLE fallback
+// carries their functions when they are skipped), so a corrupt/truncated file or a total that reaches
+// an already-loaded module (a build whose 4 KiB totals exceed the fixed offsets) warns and skips
+// instead of reaching load_nso's FATALs and bricking startup. The header check is codemods_nso_total
+// (NSO0 magic plus the 4 KiB-rounded total); the segment extents must also fit the file (a compressed
+// segment occupies its 0x60 compressed size in the file, an uncompressed one its memory size — the
+// same extents load_nso copies), so a header-only/truncated file is caught here, not inside load_nso.
+// The extra-module placement after this loop keeps its FATAL: a mod's main reaching its module is
+// contractual, not optional.
+static bool subsdk_loadable(const char *path, const char *name, uint64_t base) {
+    uint64_t total;
+    if (!codemods_nso_total(path, &total) || !total) {
+        LOG("[loader] warning: skipping %s at %s: corrupt or truncated NSO (no usable header); its functions fall back to HLE\n", name, path);
+        return false;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;  // (gone since the probe: absence is a valid state, as if never there)
+    unsigned char hdr[0x6C];
+    bool header_ok = fread(hdr, 1, sizeof hdr, f) == sizeof hdr;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fclose(f);
+    uint32_t flags = 0;
+    if (header_ok) memcpy(&flags, hdr + 0xC, 4);
+    for (int i = 0; header_ok && i < 3; i++) {
+        uint32_t file_off, mem_size, comp_size;
+        memcpy(&file_off, hdr + 0x10 + i * 0x10, 4);
+        memcpy(&mem_size, hdr + 0x10 + i * 0x10 + 8, 4);
+        memcpy(&comp_size, hdr + 0x60 + i * 4, 4);
+        uint64_t need = flags & (1u << i) ? comp_size : mem_size;
+        if (len < 0 || (uint64_t)file_off > (uint64_t)len || need > (uint64_t)len - file_off) header_ok = false;
+    }
+    if (!header_ok) {
+        LOG("[loader] warning: skipping %s at %s: corrupt or truncated NSO (segment outside the file); its functions fall back to HLE\n", name, path);
+        return false;
+    }
+    Module cand = {.name = name, .base = base, .total = total};
+    for (int j = 0; j < g_nmodules; j++)
+        if (modules_overlap(&cand, &g_modules[j])) {
+            LOG("[loader] warning: skipping %s at %llx..%llx: overlaps %s (%llx..%llx); its functions fall back to HLE\n", name,
+                (unsigned long long)cand.base, (unsigned long long)(cand.base + cand.total), g_modules[j].name,
+                (unsigned long long)g_modules[j].base, (unsigned long long)(g_modules[j].base + g_modules[j].total));
+            return false;
+        }
+    return true;
 }
 
 static Elf64Sym *sym(Module *m, uint64_t i) { return (Elf64Sym *)m->symtab + i; }
@@ -133,6 +192,11 @@ static uint64_t resolve(Module *m, uint32_t symidx) {
     const char *name = symname(m, s);
     if (s->shndx) return m->base + s->value;
     HostFn impl = hle_lookup_impl(name);
+    if (impl && !strncmp(name, "glslc", 5)) {  // the game's shader compiler: its own, when its code is there (runtime/hle/glslc.c)
+        const GameLibTables *t = gamelib_tables();
+        uint64_t guest = t && t->subsdk0_count && *t->subsdk0_count ? loader_find_symbol(name) : 0;
+        if (guest) return guest;
+    }
     if (impl) return hle_register(name, impl);  // host implementation wins over the guest SDK's
     uint64_t a = loader_find_symbol(name);
     if (a) return a;
@@ -172,14 +236,44 @@ static void relocate(Module *m) {
     LOG("relocated %-5s (%d imports bound to host stubs)\n", m->name, unresolved);
 }
 
-void loader_load(const char *exefs) {
+void loader_load(const char *exefs, const char *main_nso, const char *sdk_nso, const char *extra_name, const char *extra_nso,
+                 uint64_t extra_base) {
     char path[1024];
     static const struct { const char *name; uint64_t base; } mods[] = {{"main", MAIN_BASE}, {"sdk", SDK_BASE}};
     for (unsigned i = 0; i < 2; i++) {
         Module *m = &g_modules[g_nmodules++];
         m->name = mods[i].name;
         snprintf(path, sizeof path, "%s/%s", exefs, m->name);
+        if (main_nso && i == 0) snprintf(path, sizeof path, "%s", main_nso);  // (SKY-92: the mod's main, not the game's)
+        if (sdk_nso && i == 1) snprintf(path, sizeof path, "%s", sdk_nso);
         load_nso(m, path, mods[i].base);
+    }
+    // The game's own subsdk0/subsdk1 (rt.h bases, docs/rust-llvm-builder-phase2-subsdk-bases.md): loaded only
+    // when the player's extract carries the file — some extracts lack subsdk1, and absence is a valid state
+    // (the dispatch tables then stay empty). A present but corrupt/truncated file, or one whose total
+    // overlaps an already loaded module, warns and skips (subsdk_loadable, checked before load_nso
+    // commits anything; g_nmodules not advanced) so the HLE fallback carries the game instead of a
+    // FATAL bricking startup. Only the extra module below keeps the fatal overlap.
+    static const struct { const char *name; uint64_t base; } subs[] = {{"subsdk0", SUBSDK0_BASE}, {"subsdk1", SUBSDK1_BASE}};
+    for (unsigned i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", exefs, subs[i].name);
+        FILE *probe = fopen(path, "rb");
+        if (!probe) continue;
+        fclose(probe);
+        if (!subsdk_loadable(path, subs[i].name, subs[i].base)) continue;
+        Module *m = &g_modules[g_nmodules++];
+        m->name = subs[i].name;
+        load_nso(m, path, subs[i].base);
+    }
+    if (extra_name && extra_nso) {  // a code mod's own module (SKY-90): where the patched main reaches it, never over main or sdk
+        Module *m = &g_modules[g_nmodules++];
+        m->name = strdup(extra_name);
+        load_nso(m, extra_nso, extra_base);
+        for (int i = 0; i < g_nmodules - 1; i++)
+            if (modules_overlap(m, &g_modules[i]))
+                FATAL("%s at %llx..%llx overlaps %s (%llx..%llx): the mod's module can't be placed\n", m->name,
+                      (unsigned long long)m->base, (unsigned long long)(m->base + m->total), g_modules[i].name,
+                      (unsigned long long)g_modules[i].base, (unsigned long long)(g_modules[i].base + g_modules[i].total));
     }
     for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
 }

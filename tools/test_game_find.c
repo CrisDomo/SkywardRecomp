@@ -240,6 +240,22 @@ int main(int argc, char **argv) {
     path_of(p, sizeof p, "B5", "x"); find(p, &g);
     CHECK(g.exefs[0] && !g.romfs[0], "B5: romfs '%s'", g.romfs);
 
+    // B6: a romfs extracted without region_common (issues #94/#73: some unpackers never create that folder): the game's
+    // sound bank marks the romfs instead
+    path_of(p, sizeof p, "B6", "x/exefs/main"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B6", "x/exefs/main.npdm"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B6", "x/romfs/Sound/WZSound.brsar"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B6", "x"); find(p, &g);
+    CHECK(g.exefs[0] && g.romfs[0] && !g.nsp[0], "B6: exefs '%s' romfs '%s'", g.exefs, g.romfs);
+    CHECK(ends_with(g.exefs, "/B6/x/exefs") && ends_with(g.romfs, "/B6/x/romfs"), "B6: the folders that hold them: '%s' '%s'", g.exefs, g.romfs);
+
+    // B7: an exefs and a romfs with neither marker (neither region_common nor the sound bank): still no false match
+    path_of(p, sizeof p, "B7", "x/exefs/main"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B7", "x/exefs/main.npdm"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B7", "x/romfs/a.bin"); write_file(p, "x", 1);
+    path_of(p, sizeof p, "B7", "x"); find(p, &g);
+    CHECK(g.exefs[0] && !g.romfs[0], "B7: romfs '%s'", g.romfs);
+
     // C: several packages: update, DLC, another game, damaged one, and the base (named so the wrong ones sort and list first)
     path_of(p, sizeof p, "C", "a_update.nsp"); pfs0(p, UPDATE, 3, 0);
     path_of(p, sizeof p, "C", "b_dlc.nsp"); pfs0(p, DLC, 2, 0);
@@ -441,6 +457,45 @@ int main(int argc, char **argv) {
     if (!g_legacy) {
         game_find_describe(&g, text, sizeof text);
         CHECK(strstr(text, "no romfs folder"), "O: says romfs is missing:\n%s", text);
+    }
+
+    // P: seeded property test over randomized layouts (issues #94/#73 generalized). The hand-written B6/B7 cases
+    // pin two layouts; this sweeps 128 layouts — exefs present or not, romfs marker none / region_common /
+    // Sound/WZSound.brsar / both, plus random unrelated noise — and checks the invariants that must hold for
+    // every layout: a marker pairs the dump, no marker never invents a romfs, and the pick is deterministic.
+    if (!g_legacy) {
+        unsigned rng = 0x2545F491u;
+        for (int iter = 0; iter < 128; iter++) {
+            rng = rng * 1664525u + 1013904223u; const int has_exefs = (rng >> 16) & 1;
+            rng = rng * 1664525u + 1013904223u; const int marker = (rng >> 16) & 3;
+            rng = rng * 1664525u + 1013904223u; const int noise = (rng >> 16) % 6;
+            char scen[16];
+            snprintf(scen, sizeof scen, "P%03d", iter);
+            if (has_exefs) {
+                path_of(p, sizeof p, scen, "exefs/main"); write_file(p, "x", 1);
+                path_of(p, sizeof p, scen, "exefs/main.npdm"); write_file(p, "x", 1);
+            }
+            path_of(p, sizeof p, scen, "romfs/a.bin"); write_file(p, "x", 1);
+            if (marker & 1) { path_of(p, sizeof p, scen, "romfs/region_common/a.bin"); write_file(p, "x", 1); }
+            if (marker & 2) { path_of(p, sizeof p, scen, "romfs/Sound/WZSound.brsar"); write_file(p, "x", 1); }
+            for (int k = 0; k < noise; k++) {
+                char rel[64];
+                snprintf(rel, sizeof rel, "noise%d/junk%d.txt", k, iter);
+                path_of(p, sizeof p, scen, rel); write_file(p, "junk", 4);
+            }
+            path_of(p, sizeof p, scen, ""); find(p, &g);
+            GameFind again;
+            find(p, &again);
+            CHECK(!strcmp(g.exefs, again.exefs) && !strcmp(g.romfs, again.romfs) && !strcmp(g.nsp, again.nsp),
+                  "P%d: the pick is deterministic", iter);
+            if (has_exefs && marker)
+                CHECK(ends_with(g.exefs, "/exefs") && ends_with(g.romfs, "/romfs"),
+                      "P%d: exefs+marker %d pair the dump (exefs '%s' romfs '%s')", iter, marker, g.exefs, g.romfs);
+            else if (has_exefs)
+                CHECK(ends_with(g.exefs, "/exefs") && !g.romfs[0], "P%d: no marker, no romfs invented (romfs '%s')", iter, g.romfs);
+            else
+                CHECK(!g.exefs[0] && !g.romfs[0], "P%d: a romfs marker alone is not a dump (exefs '%s' romfs '%s')", iter, g.exefs, g.romfs);
+        }
     }
 
     printf("%d checks, %d failed\n", g_checks, g_fail);

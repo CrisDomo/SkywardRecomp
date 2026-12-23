@@ -509,12 +509,115 @@ static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     gp_n++;
 }
 void renderer_flush(void);
+// LARECOMP_GPUPROF_RANGE=<first>,<count>: every frame of the range, summarised as p50/p95 per pass. One frame's numbers
+// move several-fold between runs (0.8 -> 5.4 ms on the same frame here), so an optimisation is only visible across
+// frames. Shared edges of the same pass (same label) are pooled.
+static struct { char label[112]; float *v; int n, cap; } gp_acc[600];
+static int gp_acc_n;
+static bool gp_reported_single;
+static float *gp_frames_v;
+static int gp_frames_n, gp_frames_cap;
+void vk_gpuprof_accumulate(bool on) { gp_reported_single = !on; }
+
+static int gp_cmp(const void *a, const void *b) {
+    const float x = *(const float *)a, y = *(const float *)b;
+    return x < y ? -1 : x > y;
+}
+
+static float gp_pct(float *v, int n, int pct) {  // pct: 0..100, nearest rank on a sorted copy
+    if (n <= 0) return 0.0f;
+    qsort(v, (size_t)n, sizeof *v, gp_cmp);
+    int i = (int)((double)(n - 1) * (double)pct / 100.0 + 0.5);
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    return v[i];
+}
+
+// The summary after the last frame of the range, then the accumulator is emptied for the next range.
+void vk_gpuprof_summary(void) {
+    if (gp_frames_n <= 0) return;
+    float *ft = malloc((size_t)gp_frames_n * sizeof *ft);
+    if (ft) {
+        memcpy(ft, gp_frames_v, (size_t)gp_frames_n * sizeof *ft);
+        const float p50 = gp_pct(ft, gp_frames_n, 50);
+        memcpy(ft, gp_frames_v, (size_t)gp_frames_n * sizeof *ft);
+        const float p95 = gp_pct(ft, gp_frames_n, 95);
+        LOG("[gpuprof] %d frames: frame total p50 %.2f p95 %.2f ms (rows below: per pass, pooled over the frames)\n",
+            gp_frames_n, p50, p95);
+        free(ft);
+    }
+    int order[600];
+    float med[600];
+    for (int i = 0; i < gp_acc_n; i++) order[i] = i, med[i] = 0;
+    for (int i = 0; i < gp_acc_n; i++) {  // by p50, worst first
+        float *copy = malloc((size_t)gp_acc[i].n * sizeof *copy);
+        if (!copy) continue;
+        memcpy(copy, gp_acc[i].v, (size_t)gp_acc[i].n * sizeof *copy);
+        med[i] = gp_pct(copy, gp_acc[i].n, 50);
+        free(copy);
+    }
+    for (int i = 1; i < gp_acc_n; i++)  // (insertion sort: at most 600)
+        for (int j = i; j > 0 && med[order[j - 1]] < med[order[j]]; j--) {
+            const int t = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = t;
+        }
+    LOG("[gpuprof]   p50   p95   max  frames  pass\n");
+    for (int k = 0; k < gp_acc_n && k < 24; k++) {
+        const int i = order[k];
+        float *copy = malloc((size_t)gp_acc[i].n * sizeof *copy);
+        if (!copy) continue;
+        memcpy(copy, gp_acc[i].v, (size_t)gp_acc[i].n * sizeof *copy);
+        const float p95 = gp_pct(copy, gp_acc[i].n, 95);
+        float mx = 0;
+        for (int j = 0; j < gp_acc[i].n; j++) mx = gp_acc[i].v[j] > mx ? gp_acc[i].v[j] : mx;
+        free(copy);
+        LOG("[gpuprof] %6.3f %5.3f %5.3f %6d  %s\n", med[i], p95, mx, gp_acc[i].n, gp_acc[i].label);
+    }
+    for (int i = 0; i < gp_acc_n; i++) free(gp_acc[i].v), gp_acc[i].v = NULL, gp_acc[i].n = gp_acc[i].cap = 0;
+    gp_acc_n = 0;
+    gp_frames_n = 0;
+    gp_reported_single = true;  // (a later LARECOMP_GPUPROF_AT frame logs its own rows again)
+}
+
 void vk_gpuprof_report(void) {
     if (!gp_n) return;
     renderer_flush();
     uint64_t t[512];
     if (vkGetQueryPoolResults(g_vk.dev, gp_qp, 0, (uint32_t)gp_n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
         double per = g_vk.props.limits.timestampPeriod / 1e6, total = (t[gp_n - 1] - t[0]) * per;
+        if (!gp_reported_single) {  // (LARECOMP_GPUPROF_RANGE: pool this frame into the summary)
+            if (gp_frames_n == gp_frames_cap) {
+                const int cap = gp_frames_cap ? gp_frames_cap * 2 : 128;
+                float *grown = realloc(gp_frames_v, (size_t)cap * sizeof *grown);
+                if (grown) gp_frames_v = grown, gp_frames_cap = cap;
+            }
+            if (gp_frames_n < gp_frames_cap) gp_frames_v[gp_frames_n++] = (float)total;
+            for (int i = 0; i + 1 < gp_n; i++) {
+                const float ms = (float)((t[i + 1] - t[i]) * per);
+                int b = -1;
+                for (int k = 0; k < gp_acc_n; k++)
+                    if (!strcmp(gp_acc[k].label, gp_label[i])) {
+                        b = k;
+                        break;
+                    }
+                if (b < 0) {
+                    if (gp_acc_n >= (int)(sizeof gp_acc / sizeof *gp_acc)) continue;
+                    b = gp_acc_n++;
+                    snprintf(gp_acc[b].label, sizeof gp_acc[b].label, "%s", gp_label[i]);
+                    gp_acc[b].v = NULL, gp_acc[b].n = gp_acc[b].cap = 0;
+                }
+                if (gp_acc[b].n == gp_acc[b].cap) {
+                    const int cap = gp_acc[b].cap ? gp_acc[b].cap * 2 : 64;
+                    float *grown = realloc(gp_acc[b].v, (size_t)cap * sizeof *grown);
+                    if (!grown) continue;
+                    gp_acc[b].v = grown, gp_acc[b].cap = cap;
+                }
+                gp_acc[b].v[gp_acc[b].n++] = ms;
+            }
+            gp_n = 0;
+            return;
+        }
         LOG("[gpuprof] %d marks, %.2f ms first to last (rows: the work after each mark, until the next)\n", gp_n, total);
         for (int i = 0; i + 1 < gp_n; i++) {
             double ms = (t[i + 1] - t[i]) * per;
@@ -540,6 +643,13 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
     }
     vk_cmd();  // (an empty main buffer still carries the semaphores)
+    // A profiled frame ends each submission with its own mark: the row after it spans the wait for this submission (fence,
+    // queue), which otherwise lands inside the last pass of the chunk and made a 64x64 pass look like the frame's cost.
+    // Opt-in (LARECOMP_GPUPROF_SUBMITS=1): the marks themselves are timestamps at ALL_COMMANDS, and six more per frame cost
+    // about 0.1 ms each, so the run that attributes waits is not the run to quote absolute totals from.
+    static int submits_prof = -1;
+    if (submits_prof < 0) submits_prof = getenv("LARECOMP_GPUPROF_SUBMITS") ? atoi(getenv("LARECOMP_GPUPROF_SUBMITS")) : 0;
+    if (g_gpuprof_frame && submits_prof) gp_mark(s->main, "(submission end: the row after it is the wait for this submission)");
     s->ts_skip = wait != VK_NULL_HANDLE;
     if (s->ts_win && !s->ts_skip) s->ts_win = false;  // (not the window image's after all: counted as game work)
     if (s->ts) rec_CmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 3 + 1);
@@ -607,7 +717,7 @@ void renderer_sync(void) {
 // (overlap) The game's SyncWait on submission seq: done is the latest complete submission, *deferred the one a previous
 // call returned early for (0: none). Returns the submission to wait for now (0: none); updates *deferred. A fence
 // that is complete is never waited for; a newer fence than the deferred one waits for the deferred one and takes its
-// place; the deferred fence itself, or an older one, is waited for. (tools/test_vulkan_overlap.py)
+// place; the deferred fence itself, or an older one, is waited for. (builder/crates/repotests/tests/vulkan_harness.rs)
 static uint64_t overlap_defer(uint64_t seq, uint64_t done, uint64_t *deferred) {
     uint64_t prev = *deferred;
     if (seq <= done) {  // complete (in order: a deferred one no newer than it is complete too)
@@ -631,6 +741,12 @@ uint64_t renderer_fence_seq(void) {
     uint64_t q = submit_seq + (pending ? 1 : 0);
     pthread_mutex_unlock(&seq_lock);
     return q;
+}
+
+void renderer_wait_gpu(uint64_t seq) {
+    if (!seq) return;
+    wait_why = "window texture acquire";
+    vk_wait_seq(seq);
 }
 
 void renderer_wait_seq(uint64_t seq) {
@@ -803,9 +919,9 @@ VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
     return s;
 }
 
-// Per-draw constants that usually repeat the previous draw's (scale table, tint, driver constants): reuse that copy
+// Per-draw constants that usually repeat the previous draw's (scale table, driver constants): reuse that copy
 // while it's identical, within one submission. slot: one per kind of data.
-enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_SLOTS };
+enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_SLOTS };
 static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
     static struct { uint64_t seq, size; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS];
     uint64_t seq = vk_pending_seq();
@@ -952,6 +1068,7 @@ static struct {
     uint32_t channel_mask;
     uint8_t color_state[4], ds[8], ms[0x18], poly[4];
     float poly_offset[3];
+    bool depth_clamp;
     uint32_t attrib[16];
     int nattrib;
     uint32_t stream[16][2];
@@ -1269,6 +1386,15 @@ const char *renderer_stats(void) {
     }
     stat_draws = stat_skipped = stat_passes = stat_dispatches = stat_flushes = stat_wait_ns = 0;
     return stats_text;
+}
+
+// ShaderVariant.poly_fill / PipeKey.poly_fill. The game clamps depth where it draws shapes at the very end of the depth
+// range (nvnCommandBufferSetDepthClamp with a range of 1..1 or 0..0): clipped instead, parts past the far or near plane
+// were missing. LARECOMP_NO_DEPTH_CLAMP=1: clipped, as before.
+static uint8_t poly_bits(void) {
+    static int no = -1;
+    if (no < 0) no = getenv("LARECOMP_NO_DEPTH_CLAMP") != NULL;
+    return (uint8_t)((st.poly[2] != 1) | (st.depth_clamp && g_vk.depth_clamp && !no) << 1);
 }
 
 static void st_defaults(void) {
@@ -2301,13 +2427,13 @@ static bool set_reuse_on(void) {
 }
 static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
 // Up to the device's limit for the whole pipeline layout (8 or more; NVIDIA 15, AMD 16), the uniform buffers whose
-// copies move most: the game's constant buffers (bindings 2-16), the scale table (18), the driver constants (0), the
-// tint (19), then the compiler constants (1: one copy per submission). (Build workers: before the program is ready.)
+// copies move most: the game's constant buffers (bindings 2-16), the scale table (18), the driver constants (0),
+// then the compiler constants (1: one copy per submission). (Build workers: before the program is ready.)
 static void mark_dynamic(Prog *p) {
     if (!set_reuse_on()) return;
     uint32_t lim = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic, n = 0;
     if (lim > 32) lim = 32;
-    static const int8_t tier_of[20] = {2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1, 3};
+    static const int8_t tier_of[20] = {2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1, -1};
     for (int tier = 0; tier <= 4; tier++)
         for (int i = 0; i < p->nbinds && n < lim; i++) {
             VkBindingInfo *b = &p->binds[i];
@@ -2976,7 +3102,8 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
                                                      .topology = topo_class_base(k->topo_class)};
     c->vs = (VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     c->rs = (VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                                                     .polygonMode = k->poly_fill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1};
+                                                     .polygonMode = k->poly_fill & 1 ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1,
+                                                     .depthClampEnable = (k->poly_fill & 2) != 0};
     c->ms = (VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                    .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     c->ds = (VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -4506,6 +4633,13 @@ void backend_guest_heap_prepare(void) {
     if (!g_vk.host_import || getenv("LARECOMP_VK_NO_GMEM") || g_vk.props.vendorID == 0x10DE) return;
     gmem_userptr = true;
     plat_write_tracking_off(gc_lazy ? "the guest heap is imported in userptr chunks" : "the guest heap is a userptr import");
+#elif defined(_WIN32)
+    // Wine: the same userptr imports over the Linux drivers, and its write watch changes page protections under them.
+    // With tracking on every vkQueueSubmit waited 50-70 ms (RX 9060 XT, Wine 11.23: 19 fps in Skyloft, 190 without the
+    // import). Real Windows drivers lock imported pages, so it stays on there.
+    if (!plat_under_wine() || !g_vk.host_import || getenv("LARECOMP_VK_NO_GMEM") || g_vk.props.vendorID == 0x10DE) return;
+    gmem_userptr = true;
+    plat_write_tracking_off("Wine: the guest heap is a userptr import");
 #endif
 }
 
@@ -5065,7 +5199,7 @@ static VkDescriptorBufferInfo gfast_info(void) {
     return (VkDescriptorBufferInfo){gfast_buf, 0, GFAST_SIZE};
 }
 
-// ---- gmap_build (tools/test_vulkan_overlap.py extracts this block)
+// ---- gmap_build (builder/crates/repotests/tests/vulkan_harness.rs extracts this block)
 // The fast-copy table of a dispatch's storage slots: off[i] / size[i] the heap offset and size of slot i (size 0: not
 // in the table). Each entry is one slot's range, 256-aligned for the loads (lo..hi) - overlapping ranges share one
 // entry - with the slots it holds (bit i = storage slot i, the bit gfast_flags reports) and the exact bound bytes
@@ -5592,7 +5726,7 @@ typedef struct SetCache { uint64_t seq; uint32_t view_gen, ds_gen; int n; VkDesc
 // dyn / ndyn: the set's dynamic offsets are appended at dyn[*ndyn] (binding order, as vkCmdBindDescriptorSets takes
 // them); NULL for programs without dynamic buffers (compute).
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
-                                 const float tint[SHADER_TINT_FLOATS], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
+                                 uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
     VkWriteDescriptorSet w[MAX_BIND];
     VkDescriptorBufferInfo bi[MAX_BIND];
@@ -5633,13 +5767,13 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
             w[n].pBufferInfo = &bi[n];
         } else {
-            continue;  // rscale / tint: written below, once the textures (and their scales) are known
+            continue;  // rscale: written below, once the textures (and their scales) are known
         }
         n++;
     }
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
-        if (b->set != set || !is_ubo(b->type) || (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX)) continue;
+        if (b->set != set || !is_ubo(b->type) || (b->binding != 18 && b->binding != GMAP_BUFFER_INDEX)) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
         if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
@@ -5650,9 +5784,6 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             }
             if (lean) bi[n] = ubo_span(rscale_dedupe(sg, (const float (*)[4])rs, si->ntex < 64 ? si->ntex : 64), sizeof rs);
             else bi[n] = ubo_span(copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256), sizeof rs);
-        } else {
-            float zero[SHADER_TINT_FLOATS] = {0};
-            bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, sizeof zero, 256), sizeof zero);
         }
         w[n].pBufferInfo = &bi[n];
         n++;
@@ -6087,7 +6218,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         LOG("\n");
     }
     if (cp->si->uses_gmem_map) gfast_prepare(cb);
-    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, gx, gy, gz, NULL, NULL, NULL);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     if (gc_shift && cp->si->uses_gmem) gmem_chunk_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, GMEM_CHUNK_SET(STAGE_COMPUTE), 1u << STAGE_COMPUTE);
@@ -6163,7 +6294,7 @@ static void rec_from_state(ShaderRec *r, uint32_t mode) {
     r->a2c = st.ms[0xC] != 0;
     r->logic_op = st.color_state[1];
     r->topo = shader_topo_class(mode);
-    r->poly_fill = st.poly[2] != 1;
+    r->poly_fill = poly_bits();
 }
 
 // LARECOMP_PREP_CHECK=1 (diagnostics): a pipeline the game builds although its shaders were prepared - logs the
@@ -6401,7 +6532,7 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t rt_fmt[8] = {0};
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) rt_fmt[i] = st.rt.color[i] ? st.rt.color[i]->format : 0;
     const PipeIn in = {st.attrib, st.nattrib, (const uint32_t (*)[2])st.stream, st.nstream, rt_fmt, st.channel_mask,
-                       st.color_state[0], st.color_state[1], (const uint8_t (*)[8])st.blend, st.ms[0xC] != 0, cls, st.poly[2] != 1};
+                       st.color_state[0], st.color_state[1], (const uint8_t (*)[8])st.blend, st.ms[0xC] != 0, cls, poly_bits()};
     bool memo_on = key_memo_on();
     if (memo_on && !pr->pmemo) pr->pmemo = calloc(1, sizeof *pr->pmemo);
     struct PipeMemo *pm = memo_on ? pr->pmemo : NULL;
@@ -6573,13 +6704,12 @@ static void draw_(CmdRec *r, bool indexed) {
         if (fknown) prof_hook_known++;
     }
 #define FTEX(i) (hook_pass ? ftex[i] : shader_texture_object(1, &pr->fi->tex[i]))
-    float tint[SHADER_TINT_FLOATS] = {0};
     // fragment textures are bound before deciding the viewport (tex_sc / tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills tex_sc for stage 1).
     if (prof) prof_dyn += SDL_GetTicksNS() - prof_td_;
     PROF_T0();
     uint32_t dyn[2 * MAX_BIND], ndyn = 0;  // (set reuse: the sets' dynamic offsets, vertex then fragment)
-    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndyn);
+    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, 0, 0, 0, NULL, dyn, &ndyn);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
@@ -6625,6 +6755,21 @@ static void draw_(CmdRec *r, bool indexed) {
             vp_sx = vp_sy = u;
             vp_ox = (pw - st.rt.color[0]->width * u) * 0.5f;
             vp_oy = (ph - st.rt.color[0]->height * u) * 0.5f;
+            {   // HUD at the screen edges (SKY-85; setting, off by default): the box moves or widens for this draw
+                extern bool widescreen_hud_place(const float *u, uint64_t size, const uint8_t *verts, uint32_t stride, uint32_t count,
+                                                 uint64_t frame, float wide, float *lo, float *hi);
+                const uint32_t stride = st.nstream > 0 ? st.stream[0][0] : 0;
+                const uint64_t first = r->x[1], count = r->x[2];
+                const bool known = !indexed && st.vbuf[0].addr && stride >= 8 && count && count <= 4096 && (first + count) * stride <= st.vbuf[0].size;
+                const float box = st.rt.color[0]->width * u;
+                float lo, hi;
+                if (widescreen_hud_place((const float *)(uintptr_t)st.ubuf[0][0].addr, st.ubuf[0][0].size,
+                                         known ? (const uint8_t *)(uintptr_t)st.vbuf[0].addr + first * stride : NULL, stride,
+                                         known ? (uint32_t)count : 0, renderer_exec_frame(), pw / box, &lo, &hi)) {
+                    vp_ox += (lo + 1.0f) * 0.5f * box;
+                    vp_sx = u * (hi - lo) * 0.5f;
+                }
+            }
         }
     }
     {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
@@ -6676,7 +6821,7 @@ static void draw_(CmdRec *r, bool indexed) {
     apply_scissor();
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
-    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn);
+    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, 0, 0, 0, fii, dyn, &ndyn);
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, ndyn, ndyn ? dyn : NULL);
@@ -8536,6 +8681,7 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         }
+        case CMD_SET_DEPTH_CLAMP: st.depth_clamp = (uint8_t)r->x[0] != 0; break;
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;

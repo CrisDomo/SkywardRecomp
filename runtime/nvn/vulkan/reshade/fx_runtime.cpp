@@ -9,6 +9,7 @@
 // vk.h, record.h and paths.h declare the runtime's C functions (see fx_pipeline_cache.cpp); the device, the recorder
 // and the data root come from there instead of Longshot's dev/vk_internal.h and vk_paths.h.
 extern "C" {
+#include "../../../game_addresses.h"
 #include "../../../paths.h"
 #include "../../../reshade_import.h"
 #include "../record.h"
@@ -197,7 +198,7 @@ struct Resource {
 };
 
 // A uniform ReShade supplies itself; the block's memory stays mapped so each frame replaces the value.
-enum class SourceKind { frametime, framecount, random, pingpong, key, unsupported };
+enum class SourceKind { frametime, framecount, random, pingpong, key, skyward_palette, skyward_palette_flags, unsupported };
 struct SourceUniform {
     uint32_t offset = 0;
     bool is_float = false;
@@ -393,6 +394,8 @@ bool make_uniforms(Program& p, const FxEffect& effect, const FxPresetSection* va
                  : kind == "framecount" ? SourceKind::framecount
                  : kind == "random" ? SourceKind::random : kind == "pingpong" ? SourceKind::pingpong
                                       : kind == "key" ? SourceKind::key
+                                      : kind == "skyward_palette" ? SourceKind::skyward_palette
+                                      : kind == "skyward_palette_flags" ? SourceKind::skyward_palette_flags
                                       : SourceKind::unsupported;
         if (s.kind == SourceKind::unsupported) {
             error = "Unsupported ReShade source \"" + kind + "\" for " + u.name;
@@ -479,9 +482,17 @@ Resource* make_resource(Program& p, Resources& resources, const reshadefx::textu
     // The picture shares the device-local heap with the game: what is free of three quarters of it when this preset
     // starts (taken before its first allocation), or 6144 MB if the heaps can't be read.
     if (!p.budget_taken) {
+        // A preset may hold a quarter of what the device-local heaps still have free, and never more than 1536 MB: the
+        // old rule let it take three quarters of the whole heap (vk_device_local_free), which one preset could fill -
+        // Henrikos' at 150% render scale reached several GB, mostly full-resolution render targets the game then had to
+        // share the heap with. Big presets still fit; the card keeps its memory for textures and the frame's own passes.
         const uint64_t free_now = vk_device_local_free();
-        p.budget = free_now == ~0ull ? (6144ull << 20) : free_now;
+        const uint64_t share = free_now == ~0ull ? (768ull << 20) : free_now / 4;
+        p.budget = share < (1536ull << 20) ? share : (1536ull << 20);
         p.budget_taken = true;
+        fprintf(stderr, "[vk] ReShade: resource budget %llu MB (device-local free %llu MB, three quarters of the heap was %.1f GB)\n",
+                (unsigned long long)(p.budget >> 20), (unsigned long long)(free_now == ~0ull ? 0 : free_now >> 20),
+                free_now == ~0ull ? 0.0 : (double)(free_now + (free_now / 3)) / 1e9);
     }
     if (p.resources.size() >= 64 || p.resource_bytes + bytes > p.budget) {
         error = "ReShade resources exceed the preset limit";
@@ -919,8 +930,9 @@ Prepared prepare(Request request, Scene scene) {
         }
         cache.save();
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
-        fprintf(stderr, "[vk] ReShade: prepared in %.1f ms, Vulkan pipeline cache %u/%zu hits\n", elapsed.count(),
-                cache_hits, program->passes.size());
+        fprintf(stderr, "[vk] ReShade: prepared in %.1f ms, Vulkan pipeline cache %u/%zu hits, %zu textures holding %.1f MB\n",
+                elapsed.count(), cache_hits, program->passes.size(), program->resources.size(),
+                (double)program->resource_bytes / (1024.0 * 1024.0));
         result.message = scene.hdr ? "Ready for linear HDR gameplay" : "Ready for SDR gameplay";
         if (!program->skipped.empty()) {
             std::string names;
@@ -951,13 +963,32 @@ void blit(VkCommandBuffer cmd, VkImage from, VkImage to, const Scene& scene) {
 
 // A texture with MipLevels (Glamayre's GITexture: MipLevels=4) is rendered at level 0 only; the levels a shader reads
 // with tex2Dlod are built from it, one linear blit per level, as ReShade's own runtime does.
+// Between ReShade passes only what the previous pass wrote (colour attachments, mip blits, copies) has to be visible
+// to the next pass (fragment shader samples, colour writes, transfers). vk_full_barrier is ALL_COMMANDS + every memory
+// access, so a 46-pass preset (Henriko's, Glamayre + bloom + motion blur) paid 46 full pipeline flushes per frame,
+// serialising work that already waits on the same writes; this scopes the dependency to those stages instead. The
+// frame's ingress and egress still use the full barrier (the game's own image is involved there).
+static void grade_barrier(VkCommandBuffer cmd) {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    rec_CmdPipelineBarrier2(cmd, &di);
+}
+
 void generate_mips(VkCommandBuffer cmd, Image& image) {
     auto extent = [&](uint32_t level, VkOffset3D& out) {
         out = {static_cast<int32_t>(std::max(1u, image.width >> level)),
                static_cast<int32_t>(std::max(1u, image.height >> level)), 1};
     };
     for (uint32_t level = 1; level < image.levels; ++level) {
-        vk_full_barrier(cmd);
+        grade_barrier(cmd);
         VkImageBlit region{};
         region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.srcSubresource.mipLevel = level - 1;
@@ -971,6 +1002,42 @@ void generate_mips(VkCommandBuffer cmd, Image& image) {
                          VK_FILTER_LINEAR);
     }
     vk_full_barrier(cmd);
+}
+
+// Skyward Sword HD's active stage palette (dLightEnv_c::currentSpf, which the game blends between the stage's 20
+// palettes by time of day and area): its blur / softness distances, the Wii's watercolor ranges. The stage's 20
+// palettes are copied from palette/palette.spf (byte-swapped) to a fixed place in the main program's bss (20 x 0x208
+// bytes); currentSpf is the Spf just before them (GA(SS_LIGHT_ENV_CUR_SPF)), as in the Wii's dLightEnv_c (zeldaret/ss
+// d_light_env.h: currentSpf at +0x4, spfs[20] at +0x20C). In each Spf, +0x1DC: blur dist, blur diffuse, softness
+// dist, softness diffuse (f32); +0x1ED: nonzero turns the effects off. Every value is checked, and anything
+// implausible (or no address for this game version) reads as "no palette" (valid = 0) so the effect keeps its own
+// settings.
+// LARECOMP_RESHADE_GAME_PALETTE=0 turns the read off.
+struct GamePalette { float soft, soft_diff, blur, blur_diff, off; bool valid; };
+static GamePalette read_game_palette() {
+    static const bool on = [] { const char* e = getenv("LARECOMP_RESHADE_GAME_PALETTE"); return !e || atoi(e) != 0; }();
+    GamePalette g{0, 0, 0, 0, 0, false};
+    const uint64_t at = g_ga ? GA(SS_LIGHT_ENV_CUR_SPF) : 0;
+    if (!on || !at) return g;
+    const auto* spf = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(at));
+    float v[4];
+    std::memcpy(v, spf + 0x1DC, sizeof v);
+    const uint8_t off = spf[0x1ED];
+    for (float f : v)
+        if (!std::isfinite(f) || f < -1.0e6f || f > 1.0e6f) return g;
+    g.blur = v[0]; g.blur_diff = v[1]; g.soft = v[2]; g.soft_diff = v[3];
+    g.off = off ? 1.0f : 0.0f;
+    g.valid = g.blur > 0.0f && g.blur_diff >= 0.0f;
+    static float last[5] = {-1, -1, -1, -1, -1};
+    const float now[5] = {g.blur, g.blur_diff, g.soft, g.soft_diff, g.off};
+    bool changed = false;
+    for (int i = 0; i < 5; ++i) changed |= std::fabs(now[i] - last[i]) > 50.0f || (i == 4 && now[i] != last[i]);
+    if (changed) {
+        std::memcpy(last, now, sizeof last);
+        fprintf(stderr, "[vk] ReShade: game palette blur %g / %g, softness %g / %g, effects %s%s\n", g.blur, g.blur_diff,
+                g.soft, g.soft_diff, off ? "off" : "on", g.valid ? "" : " (not plausible: ignored)");
+    }
+    return g;
 }
 
 // The values ReShade fills in (source = "frametime" / "framecount" / "random") change every frame, so the blocks
@@ -1017,6 +1084,28 @@ void update_sources(Program& p) {
                 if (source.is_float) write(0.0f);
                 else write(static_cast<uint32_t>(0));
                 break;
+            // skyward_palette: x = softness distance, y = softness transition, z = blur distance, w = blur transition
+            // (softness first: the near zone, then the far one). skyward_palette_flags: x = valid (1 / 0), y = the
+            // palette turns the effects off (1 / 0). An integer or bool uniform gets the values rounded.
+            case SourceKind::skyward_palette:
+            case SourceKind::skyward_palette_flags: {
+                static uint64_t read_frame = ~0ull;
+                static GamePalette g;
+                if (read_frame != frame) { read_frame = frame; g = read_game_palette(); }
+                const float vals[4] = {source.kind == SourceKind::skyward_palette ? g.soft : (g.valid ? 1.0f : 0.0f),
+                                       source.kind == SourceKind::skyward_palette ? g.soft_diff : g.off,
+                                       source.kind == SourceKind::skyward_palette ? g.blur : 0.0f,
+                                       source.kind == SourceKind::skyward_palette ? g.blur_diff : 0.0f};
+                for (uint32_t c = 0; c < source.count && c < 4; ++c) {
+                    if (source.is_float) {
+                        std::memcpy(bytes + source.offset + 4 * c, &vals[c], 4);
+                    } else {
+                        const int32_t i = static_cast<int32_t>(std::lround(vals[c]));
+                        std::memcpy(bytes + source.offset + 4 * c, &i, 4);
+                    }
+                }
+                break;
+            }
             case SourceKind::unsupported: break;
             }
         }
@@ -1108,19 +1197,19 @@ void render(VkCommandBuffer cmd, Program& p, VkImage image, VkImageView depth) {
             continue;
         }
         if (depth && samples_depth(*pass)) depth_stats.ran++;
-        vk_full_barrier(cmd);
+        grade_barrier(cmd);
         const auto& input = p.scene_ping[read];
         const auto& output = pass->target_count ? *pass->targets[0] : p.scene_ping[read ^ 1];
         const auto width = output.width, height = output.height;
         if (pass->copy_scene) {
             const VkImageCopy copy{color_layers, {}, color_layers, {}, {width, height, 1}};
             rec_CmdCopyImage(cmd, input.image, VK_IMAGE_LAYOUT_GENERAL, output.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-            vk_full_barrier(cmd);
+            grade_barrier(cmd);
         }
         // A pass reading a texture it also writes sees what was there before the draw.
         for (const auto& b : pass->bindings)
             if (b.copy) {
-                vk_full_barrier(cmd);
+                grade_barrier(cmd);
                 blit_image(cmd, b.copy->image, b.image->image, b.copy->width, b.copy->height);
             }
         // Set 0: this effect's uniforms. Set 1: the pass's sampled textures. Both belong to this submission; the
@@ -1322,6 +1411,56 @@ void tick() {
 
 // Starts the preparation for this picture when needed and answers whether record() would grade it now (the present
 // path asks before it copies the image).
+// The selected preset's file and the .fx / .fxh files under shaders/ are watched (their newest write time, once a
+// second, only while a preset is on): an edit or a new shader reloads the preset without a restart. The program in
+// use stays on screen until the new one is prepared (tick). Called with s.mutex held.
+static void watch_files(State& s) {
+    using clock = std::chrono::steady_clock;
+    static clock::time_point next;
+    static std::string watched;
+    static auto seen = fs::file_time_type::min();
+    const auto now = clock::now();
+    if (now < next) return;
+    next = now + std::chrono::seconds(1);
+    if (s.request.preset != user_preset || s.request.name.empty()) return;
+    const auto root = user_root();
+    if (root.empty()) return;
+    auto stamp = fs::file_time_type::min();  // (not {}: libstdc++'s file clock counts from 2174, real times are below it)
+    auto take = [&stamp](const fs::path& p) {
+        std::error_code error;
+        const auto t = fs::last_write_time(p, error);
+        if (!error && t > stamp) stamp = t;
+    };
+    const auto preset = fx_asset(root / presets_folder, fs::u8path(s.request.name));
+    if (!preset.empty()) take(preset);
+    std::error_code error;
+    // The shader files are listed rarely (10 s) and only stat'ed once a second: a Henrikos pack is hundreds of files and
+    // walking the whole tree every second was a stat storm on the UI thread during play. A shader added to the folder
+    // still shows up, at most 10 s later.
+    static std::vector<fs::path> shaders;
+    static clock::time_point listed;
+    if (shaders.empty() || now > listed) {
+        shaders.clear();
+        listed = now + std::chrono::seconds(10);
+        for (fs::recursive_directory_iterator it(root / shaders_folder, fs::directory_options::skip_permission_denied,
+                                                 error), end;
+             !error && it != end; it.increment(error)) {
+            const auto ext = it->path().extension();
+            if (ext == ".fx" || ext == ".fxh") shaders.push_back(it->path());
+        }
+        error.clear();
+    }
+    for (const auto& p : shaders) take(p);
+    if (watched != s.request.name) {  // (a new selection: its files as they are now are the baseline)
+        watched = s.request.name, seen = stamp;
+        return;
+    }
+    if (stamp == seen) return;
+    seen = stamp;
+    fprintf(stderr, "[vk] ReShade: %s or a shader changed on disk: reloading it\n", s.request.name.c_str());
+    request_preset(s, user_preset, std::string(s.request.name), true, false);
+}
+
 static bool poll(TexBackend* picture, bool native_hdr) {
     // Longshot also checked the image's usage; TexBackend keeps none, and textures.c makes the present image with
     // TRANSFER_SRC | TRANSFER_DST (the present path blits from it and uploads into it).
@@ -1347,6 +1486,7 @@ static bool poll(TexBackend* picture, bool native_hdr) {
     auto& s = state();
     std::lock_guard lock(s.mutex);
     if (!s.request.preset) return false;
+    watch_files(s);
     // The game's picture alternates between the widescreen and 16:9 sizes (interiors, menus, fades), and every size
     // needs its own prepared program - about a gigabyte of textures at 2x. Preparing on each flip rebuilt the effect
     // over and over and churned GPU memory until a device fault, so a prepare waits for a size to hold; brief flips

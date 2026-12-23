@@ -9,7 +9,7 @@
 # tag (bump FSR_NATIVE_TAG and the pins in the script together).
 #
 # Run it: Actions -> FSR native (Linux) -> Run workflow (the app needs this release to exist before "Install FSR 4"
-# works for players; until then the row says it isn't available to download yet). tools/test_fsr_native_packaging.py
+# works for players; until then the row says it isn't available to download yet). builder/crates/repotests/tests/text_checks2.rs (fsr_native_packaging)
 # keeps this file, the script and the app's constants in step.
 name: FSR native (Linux)
 on:

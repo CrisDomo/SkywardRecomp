@@ -1,0 +1,9 @@
+flat 0
+success 1
+reason 
+base only.nup
+update upd.nup
+keys -
+mtime 1700000000
+run 1 update 1 tamper 0
+run 2 update 1 tamper 0

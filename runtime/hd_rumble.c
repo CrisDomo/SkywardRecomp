@@ -17,6 +17,15 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+// Call the kernel syscall directly instead of relying on Bionic's memfd_create symbol availability.
+static int android_memfd_create(const char *name, unsigned int flags) {
+    return (int)syscall(__NR_memfd_create, name, flags);
+}
+#define memfd_create android_memfd_create
+#endif
 #else
 #include <windows.h>
 #endif

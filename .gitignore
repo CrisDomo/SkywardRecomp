@@ -12,6 +12,7 @@ generated-*/
 !/fonts/README.md
 # build output, caches, saves and settings
 build/
+builder/target/
 /cache/
 /fsr/
 /fidelityfx_pipelines.bin
@@ -19,7 +20,6 @@ save/
 /skywardrecomp.ini
 /gamecontrollerdb.txt
 # tools and Python environments (machine-specific)
-tools/venv/
 venv/
 __pycache__/
 .DS_Store
@@ -50,3 +50,6 @@ docs/agents/
 CONTEXT.md
 docs/adr/
 docs/prompts/
+docs/superpowers/
+# this machine's folders for tools/ci-local/run.sh
+/tools/ci-local/local.env
